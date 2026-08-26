@@ -64,8 +64,7 @@ class BatteryInfoActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        repository.acquire()
-        lifecycleScope.launch { runCatching { repository.refreshAll() } }
+        repository.acquireAndRefresh(lifecycleScope)
     }
 
     override fun onStop() {

@@ -99,6 +99,14 @@ class EarbudsRepository(private val appContext: Context) {
         }
     }
 
+    /** Acquires a lease and kicks off a background refresh so a newly visible screen or tile
+     *  doesn't show stale cached state; used by every [acquire] call site instead of duplicating
+     *  the launch-on-IO-and-swallow-failure boilerplate at each one. */
+    fun acquireAndRefresh(callerScope: CoroutineScope) {
+        acquire()
+        callerScope.launch { withContext(Dispatchers.IO) { runCatching { refreshAll() } } }
+    }
+
     /** Sets the ANC mode; always attempts a connection even during the failure cooldown, since
      *  this only runs off an explicit tap rather than an ambient/repeated trigger. */
     suspend fun setAncMode(mode: AncMode) {

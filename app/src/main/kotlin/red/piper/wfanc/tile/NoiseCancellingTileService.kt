@@ -43,15 +43,10 @@ class NoiseCancellingTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        repository.acquire()
+        repository.acquireAndRefresh(serviceScope)
         observationJob = serviceScope.launch {
             combine(repository.ancMode, repository.connectionState, repository.battery, ::Triple)
                 .collect { (mode, state, battery) -> updateTile(mode, state, battery) }
-        }
-        // The repository only fetches state in response to a command; opening the QS panel
-        // should show fresh data rather than whatever happened to be cached from last time.
-        serviceScope.launch {
-            withContext(Dispatchers.IO) { runCatching { repository.refreshAll() } }
         }
     }
 
