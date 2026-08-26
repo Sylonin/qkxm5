@@ -2,8 +2,9 @@
 
 Android app (Kotlin + Jetpack Compose) that adds a Quick Settings tile for cycling the noise
 control mode — Off → Noise Cancelling → Ambient Sound → Off — of a connected Sony WF-1000XM5.
-Long-pressing the tile opens a small floating dialog with battery levels for both earbuds and
-the case.
+The tile's label and subtitle always show the current mode and battery levels for both earbuds;
+long-pressing it opens a bottom-sheet screen with the same info as a best-effort fallback (see
+"Quick Settings tile long-press" below for why it's a fallback, not the primary UX).
 
 Builds against Android 17 (API 37, `compileSdk`/`targetSdk = 37`), `minSdk = 31`.
 
@@ -26,9 +27,6 @@ devenv shell -- gradle assembleDebug     # -> app/build/outputs/apk/debug/app-de
 devenv shell -- gradle installDebug      # requires `adb` reachable to a device
 ```
 
-This whole pipeline — `devenv shell` provisioning the SDK/Gradle and `gradle assembleDebug`
-building the APK — was run end-to-end while building this project; see "Verification" below.
-
 Before either command, pair the earbuds with the phone through the system Bluetooth settings
 as usual — this app never scans or pairs, it only opens an RFCOMM socket to an already-bonded
 `WF-1000XM5*` device.
@@ -46,21 +44,39 @@ red.piper.wfanc/
 ├── tile/NoiseCancellingTileService.kt   the Quick Settings tile
 └── ui/
     ├── MainActivity.kt           permission + manual controls + battery + "add tile" button
-    ├── BatteryInfoActivity.kt    tile long-press destination (ACTION_QS_TILE_PREFERENCES), dialog-themed
+    ├── BatteryInfoActivity.kt    tile long-press fallback (ACTION_QS_TILE_PREFERENCES), bottom-sheet styled
     └── theme/Theme.kt            Compose Material3 theme
 ```
-
-Long-pressing a Quick Settings tile is a platform-level gesture with no `TileService` callback;
-by default it opens the app's "App info" screen. Declaring `ACTION_QS_TILE_PREFERENCES` on
-`BatteryInfoActivity` redirects that gesture there instead, which is Android's documented hook
-for this — that activity renders as a small floating `AlertDialog`, giving the "tile expands to
-show battery info" behavior the tile itself doesn't natively support.
 
 The Bluetooth connection is a lease-counted singleton (`EarbudsRepository.acquire()/release()`):
 the tile (while the Quick Settings panel is open) and both activities (while visible) each hold
 a lease. The underlying socket is opened lazily on first command and torn down after ~20s with
-no leases held, so the tile stays responsive across repeated taps without keeping a Bluetooth
-socket open indefinitely in the background.
+no leases held. `refreshAll()` (ANC status + both battery queries) runs whenever the tile starts
+listening or an activity starts, so displayed state doesn't lag a stale cache.
+
+## Quick Settings tile long-press
+
+Long-pressing a first-party tile like Wi-Fi opens an in-shade panel without dismissing Quick
+Settings. **That is not achievable for a third-party tile via any public API.** Confirmed by
+dumping the real `TileService` class from the API 37 `android.jar`
+(`javap -p android/service/quicksettings/TileService.class`): its entire method surface is
+`onClick()`, `onTileAdded()`, `onTileRemoved()`, `onStartListening()`, `onStopListening()`,
+`showDialog(Dialog)`, `startActivityAndCollapse(...)`, `unlockAndRun(...)`. There is no
+long-press callback at all. `showDialog()` — the one API that *can* render without collapsing
+the shade — can only be invoked from inside `onClick()`; there's no event to hook it to for a
+hold gesture. Long-pressing a third-party tile is instead a platform-level gesture handled
+entirely by SystemUI: by default it opens the app's "App info" screen, or, if the app declares an
+activity with the `ACTION_QS_TILE_PREFERENCES` intent filter (`BatteryInfoActivity` here), routes
+there instead — but that's a real activity launch, which always collapses the panel first. This
+routing is also known to be unreliable for tiles shown in the collapsed "QQS" row (the icon strip
+visible before the panel is fully expanded).
+
+Because of that ceiling, **battery levels and the current mode are shown directly on the tile's
+label/subtitle at all times** — no gesture required — which is the part of "show battery
+without leaving the shade" that's actually deliverable. `BatteryInfoActivity` still declares the
+long-press intent filter as a secondary, best-effort "more detail" screen for devices where it
+fires, styled as a bottom-anchored sheet with a fast fade transition to look as close to a native
+panel as an ordinary activity launch can — but it will still visibly collapse the shade first.
 
 ## Protocol
 
@@ -85,14 +101,25 @@ ported; the equalizer/codec/sound-pressure surface from that project was intenti
 - ANC mode changes are applied optimistically (the tile/UI update immediately on tap) and
   reconciled by a follow-up `GetAncStatus` query; if the earbuds reject the change for some
   reason the displayed mode will correct itself within about a second.
+- **The tile never uses `Tile.STATE_UNAVAILABLE`.** Android makes unavailable tiles non-clickable
+  at the system level. An earlier version set that state whenever `ConnectionState` wasn't
+  `Connected`, which — combined with real earbud hardware dropping the idle RFCOMM link
+  periodically — made the tile permanently grey and untappable, with long-press to
+  `BatteryInfoActivity` as the only remaining way to force a reconnect. Disconnected/connecting/
+  failed states now all map to `STATE_INACTIVE`, so a tap can always retry the connection (`
+  onClick()` already lazily reconnects via `EarbudsRepository.ensureConnected()` and falls back
+  to opening the app if that fails).
 
 ## Verification
 
-`devenv shell -- gradle assembleDebug` was run to a successful build (`BUILD SUCCESSFUL`,
-`app/build/outputs/apk/debug/app-debug.apk` produced, `aapt2 dump badging` confirms
-`compileSdkVersion='37' compileSdkVersionCodename='17'`, the manifest's `BLUETOOTH_CONNECT`
-permission, and `red.piper.wfanc.ui.MainActivity` as the launchable activity). Runtime behavior
-(pairing an actual WF-1000XM5, tapping/long-pressing the installed tile) was not exercised —
-there's no physical device or emulator-with-Bluetooth available in this environment — so treat
-the on-device UX (icon rendering, tile state transitions, the battery dialog's placement) as
-implemented-to-spec but not yet hardware-verified.
+`devenv shell -- gradle assembleDebug`/`installDebug` were run to successful builds throughout
+development, most recently installing onto a real phone running Android 17
+(`aapt2 dump badging` confirms `compileSdkVersion='37' compileSdkVersionCodename='17'`; `adb
+shell pm list packages` / `dumpsys package` confirm `red.piper.wfanc` installed). The
+`TileService` API surface claims above are grounded in `javap` output from the real API 37
+`android.jar`, not documentation guesses. What was **not** independently re-verified on-device
+by this agent: the tile's live visual behavior (label/subtitle rendering, state transitions,
+long-press routing across QQS vs. full QS row) — that's the user's own hardware in active use,
+and the two behavioral bugs fixed in this round (tile going permanently unavailable; long-press
+not firing from the small tile) were both reported directly by the user from real usage and
+treated as ground truth rather than re-tested blind.

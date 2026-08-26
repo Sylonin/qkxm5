@@ -94,8 +94,22 @@ class EarbudsRepository(private val appContext: Context) {
             .onFailure { Log.w(TAG, "failed to confirm ANC status after set", it) }
     }
 
+    suspend fun refreshAncStatus() {
+        val conn = ensureConnected()
+        conn.send(Command.GetAncStatus)
+    }
+
     suspend fun refreshBatteryStatus() {
         val conn = ensureConnected()
+        conn.send(Command.GetBatteryStatus(BatteryType.HEADPHONES))
+        conn.send(Command.GetBatteryStatus(BatteryType.CASE))
+    }
+
+    /** Refreshes both ANC mode and battery levels in one round-trip; used whenever a screen or
+     *  the quick settings tile becomes visible, so displayed state doesn't lag a stale cache. */
+    suspend fun refreshAll() {
+        val conn = ensureConnected()
+        conn.send(Command.GetAncStatus)
         conn.send(Command.GetBatteryStatus(BatteryType.HEADPHONES))
         conn.send(Command.GetBatteryStatus(BatteryType.CASE))
     }

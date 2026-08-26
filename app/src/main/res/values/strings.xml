@@ -5,6 +5,9 @@
     <string name="tile_name">Noise Control</string>
     <string name="tile_subtitle_connecting">Connecting…</string>
     <string name="tile_subtitle_disconnected">Not connected</string>
+    <string name="tile_battery_both">L %1$d%% · R %2$d%%</string>
+    <string name="tile_battery_left_only">L %1$d%%</string>
+    <string name="tile_battery_right_only">R %1$d%%</string>
 
     <string name="anc_mode_title">Noise control</string>
     <string name="anc_off">Off</string>
@@ -28,5 +31,5 @@
     <string name="grant_permission_button">Grant permission</string>
 
     <string name="add_tile_button">Add Quick Settings tile</string>
-    <string name="long_press_hint">Tip: long-press the Quick Settings tile to see battery levels.</string>
+    <string name="long_press_hint">Battery levels show directly on the tile. Long-press support for more detail is best-effort and varies by device.</string>
 </resources>

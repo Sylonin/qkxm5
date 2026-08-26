@@ -1,18 +1,25 @@
 package red.piper.wfanc.ui
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -26,18 +33,31 @@ import red.piper.wfanc.bluetooth.EarbudsRepository
 import red.piper.wfanc.ui.theme.WfancTheme
 
 /**
- * The tile's "expanded" long-press destination (see the ACTION_QS_TILE_PREFERENCES intent filter
- * in the manifest). Renders as a small floating dialog over whatever was on screen, showing the
- * current battery levels and letting the user pull a fresh reading.
+ * Fallback long-press destination for the Quick Settings tile (see the ACTION_QS_TILE_PREFERENCES
+ * intent filter in the manifest). `TileService` has no long-press callback and no API to render
+ * inline without collapsing the panel — see NoiseCancellingTileService's doc comment — so this is
+ * a genuine activity launch, not an in-shade overlay. It's styled and positioned as a bottom
+ * sheet (matching the platform's own Wi-Fi/Internet panel) and given a fast slide-up transition
+ * to feel as close to a native panel as an ordinary activity can, but the outgoing shade will
+ * still visibly collapse first on the devices where this path fires at all. Since battery levels
+ * are shown directly on the tile itself now, this screen is a secondary "more detail" surface
+ * rather than the only way to see them.
  */
 class BatteryInfoActivity : ComponentActivity() {
     private val repository by lazy { (application as WfancApp).earbudsRepository }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Fast fade rather than a directional slide: this activity has no natural "from"
+            // edge to slide from, and a quick materialize-in-place reads closer to the QS
+            // panel's own transition than a mismatched slide would.
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, android.R.anim.fade_in, android.R.anim.fade_out)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, android.R.anim.fade_in, android.R.anim.fade_out)
+        }
         setContent {
             WfancTheme {
-                BatteryDialogContent(repository = repository, onDismiss = ::finish)
+                BatteryPanelContent(repository = repository, onDismiss = ::finish)
             }
         }
     }
@@ -45,7 +65,7 @@ class BatteryInfoActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         repository.acquire()
-        lifecycleScope.launch { runCatching { repository.refreshBatteryStatus() } }
+        lifecycleScope.launch { runCatching { repository.refreshAll() } }
     }
 
     override fun onStop() {
@@ -55,22 +75,25 @@ class BatteryInfoActivity : ComponentActivity() {
 }
 
 @Composable
-private fun BatteryDialogContent(repository: EarbudsRepository, onDismiss: () -> Unit) {
+private fun BatteryPanelContent(repository: EarbudsRepository, onDismiss: () -> Unit) {
     val battery by repository.battery.collectAsStateWithLifecycle()
     val connectionState by repository.connectionState.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = {
-            TextButton(onClick = { scope.launch { runCatching { repository.refreshBatteryStatus() } } }) {
-                Text(stringResource(R.string.refresh_button))
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close_button)) } },
-        title = { Text(stringResource(R.string.battery_title)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth(),
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(stringResource(R.string.battery_title), style = MaterialTheme.typography.titleMedium)
+
                 val currentConnectionState = connectionState
                 when (currentConnectionState) {
                     is ConnectionState.Connecting -> Text(stringResource(R.string.status_connecting))
@@ -80,9 +103,19 @@ private fun BatteryDialogContent(repository: EarbudsRepository, onDismiss: () ->
                 BatteryLine(stringResource(R.string.battery_left), battery.left)
                 BatteryLine(stringResource(R.string.battery_right), battery.right)
                 BatteryLine(stringResource(R.string.battery_case), battery.case)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = { scope.launch { runCatching { repository.refreshBatteryStatus() } } }) {
+                        Text(stringResource(R.string.refresh_button))
+                    }
+                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.close_button)) }
+                }
             }
-        },
-    )
+        }
+    }
 }
 
 @Composable

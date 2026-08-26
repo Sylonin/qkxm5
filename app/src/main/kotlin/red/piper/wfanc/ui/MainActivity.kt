@@ -44,6 +44,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
@@ -70,6 +71,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         repository.acquire()
+        lifecycleScope.launch { runCatching { repository.refreshAll() } }
     }
 
     override fun onStop() {
