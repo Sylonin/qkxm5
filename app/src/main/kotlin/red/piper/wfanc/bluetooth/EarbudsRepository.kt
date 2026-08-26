@@ -101,15 +101,15 @@ class EarbudsRepository(private val appContext: Context) {
 
     /** Acquires a lease and kicks off a background refresh so a newly visible screen or tile
      *  doesn't show stale cached state; used by every [acquire] call site instead of duplicating
-     *  the launch-on-IO-and-swallow-failure boilerplate at each one. */
+     *  the launch-and-swallow-failure boilerplate at each one. */
     fun acquireAndRefresh(callerScope: CoroutineScope) {
         acquire()
-        callerScope.launch { withContext(Dispatchers.IO) { runCatching { refreshAll() } } }
+        callerScope.launch { runCatching { refreshAll() } }
     }
 
     /** Sets the ANC mode; always attempts a connection even during the failure cooldown, since
      *  this only runs off an explicit tap rather than an ambient/repeated trigger. */
-    suspend fun setAncMode(mode: AncMode) {
+    suspend fun setAncMode(mode: AncMode) = withContext(Dispatchers.IO) {
         val conn = ensureConnected(force = true)
         conn.send(Command.SetAnc(mode = mode))
         _ancMode.value = mode // optimistic; reconciled once the status confirmation below arrives
@@ -117,12 +117,12 @@ class EarbudsRepository(private val appContext: Context) {
             .onFailure { Log.w(TAG, "failed to confirm ANC status after set", it) }
     }
 
-    suspend fun refreshAncStatus() {
+    suspend fun refreshAncStatus() = withContext(Dispatchers.IO) {
         val conn = ensureConnected()
         conn.send(Command.GetAncStatus)
     }
 
-    suspend fun refreshBatteryStatus() {
+    suspend fun refreshBatteryStatus() = withContext(Dispatchers.IO) {
         val conn = ensureConnected()
         conn.send(Command.GetBatteryStatus(BatteryType.HEADPHONES))
         conn.send(Command.GetBatteryStatus(BatteryType.CASE))
@@ -130,7 +130,7 @@ class EarbudsRepository(private val appContext: Context) {
 
     /** Refreshes both ANC mode and battery levels in one round-trip; used whenever a screen or
      *  the quick settings tile becomes visible, so displayed state doesn't lag a stale cache. */
-    suspend fun refreshAll() {
+    suspend fun refreshAll() = withContext(Dispatchers.IO) {
         val conn = ensureConnected()
         conn.send(Command.GetAncStatus)
         conn.send(Command.GetBatteryStatus(BatteryType.HEADPHONES))

@@ -13,7 +13,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
 import red.piper.wfanc.bluetooth.AncMode
@@ -66,12 +65,10 @@ class NoiseCancellingTileService : TileService() {
         super.onClick()
         val requestedMode = (repository.ancMode.value ?: AncMode.OFF).next()
         serviceScope.launch {
-            val succeeded = withContext(Dispatchers.IO) {
-                runCatching {
-                    repository.setAncMode(requestedMode)
-                    repository.refreshBatteryStatus() // piggyback: connection's already open
-                }.isSuccess
-            }
+            val succeeded = runCatching {
+                repository.setAncMode(requestedMode)
+                repository.refreshBatteryStatus() // piggyback: connection's already open
+            }.isSuccess
             if (!succeeded) openApp()
         }
     }
