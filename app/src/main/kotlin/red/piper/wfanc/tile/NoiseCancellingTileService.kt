@@ -84,13 +84,20 @@ class NoiseCancellingTileService : TileService() {
     private fun updateTile(mode: AncMode?, connectionState: ConnectionState, battery: EarbudsBatteryState) {
         val tile = qsTile ?: return
         when {
-            connectionState is ConnectionState.Connected && mode != null -> {
+            mode != null && connectionState !is ConnectionState.Failed -> {
+                // Covers Connected, and also Connecting/Disconnected with cached data: those two
+                // just mean the repository's idle-timed-out socket is being silently reopened
+                // (normal, usually sub-second) or was cleanly closed and hasn't reconnected yet.
+                // Keep showing the last known mode/battery through that instead of flashing a
+                // "Connecting…" placeholder every time the shade is pulled down after a period of
+                // inactivity — only a genuine Failed state is worth interrupting the display for.
                 tile.state = if (mode == AncMode.OFF) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
                 applyModeVisuals(tile, mode)
                 tile.subtitle = formatBatterySubtitle(battery)
             }
 
-            connectionState is ConnectionState.Connecting -> {
+            connectionState is ConnectionState.Connecting || connectionState is ConnectionState.Disconnected -> {
+                // No cached mode yet: this is a genuine first-ever connection with nothing to show.
                 tile.state = Tile.STATE_INACTIVE
                 tile.label = getString(R.string.tile_name)
                 tile.subtitle = getString(R.string.tile_subtitle_connecting)
