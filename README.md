@@ -24,10 +24,25 @@ hardware over Bluetooth RFCOMM and has no native code, so none of that is needed
 
 ```
 devenv shell -- gradle assembleDebug     # -> app/build/outputs/apk/debug/app-debug.apk
+devenv shell -- gradle assembleRelease   # -> app/build/outputs/apk/release/app-release.apk
 devenv shell -- gradle installDebug      # requires `adb` reachable to a device
+devenv shell -- gradle installRelease
 ```
 
-Before either command, pair the earbuds with the phone through the system Bluetooth settings
+Release is signed with the same auto-generated debug keystore as the debug build type (see
+`app/build.gradle.kts`'s `release { signingConfig = signingConfigs.getByName("debug") }`) — that
+makes it directly `adb install`-able and able to replace an existing debug install in place
+(same signing certificate), which is all local testing needs. It is **not** suitable for actual
+distribution (Play Store, etc.); that needs its own dedicated, securely-stored release key.
+
+Release is ~15x smaller than debug (2.0 MB vs 31 MB, measured on this build): R8 minification/
+resource shrinking (`isMinifyEnabled = true`) accounts for most of it, plus debug-only weight
+that release never carries at all — `debugImplementation(libs.androidx.ui.tooling)` (Compose's
+preview/inspection runtime) and unstripped native libs (this environment has no NDK to strip
+`libandroidx.graphics.path.so`, so debug packages it as-is; release's R8 pass removes far more
+of what's unused regardless).
+
+Before any of the commands above, pair the earbuds with the phone through the system Bluetooth
 as usual — this app never scans or pairs, it only opens an RFCOMM socket to an already-bonded
 `WF-1000XM5*` device.
 

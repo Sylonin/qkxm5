@@ -22,6 +22,10 @@ android {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Local/dev signing only: reuses the auto-generated debug keystore so this build is
+            // directly `adb install`-able (and can replace an existing debug install in place)
+            // without managing a dedicated key. Real distribution needs its own signing key.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
