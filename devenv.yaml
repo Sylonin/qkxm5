@@ -1,0 +1,7 @@
+inputs:
+  nixpkgs:
+    url: github:cachix/devenv-nixpkgs/rolling
+
+# Android SDK packages (platform, build-tools, ...) are unfree.
+nixpkgs:
+  allow_unfree: true

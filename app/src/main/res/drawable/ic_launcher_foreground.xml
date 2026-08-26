@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Two earbuds joined by an arc: kept inside the ~72dp adaptive icon safe zone. -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M27,40 A13,13 0 1,0 27,66 A13,13 0 1,0 27,40 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M81,40 A13,13 0 1,0 81,66 A13,13 0 1,0 81,40 Z" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M27,40 A27,27 0 0,1 81,40" />
+</vector>

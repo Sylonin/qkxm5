@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Only needed to talk to an already-bonded device; no discovery/scanning is performed,
+         so BLUETOOTH_SCAN / location permissions are not required. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <uses-feature
+        android:name="android.hardware.bluetooth"
+        android:required="true" />
+
+    <application
+        android:name=".WfancApp"
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.Wfanc"
+        android:supportsRtl="true">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Wfanc">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Long-pressing the quick settings tile is a platform-level gesture: by default it
+             opens the app's "App info" screen, but declaring ACTION_QS_TILE_PREFERENCES on an
+             activity redirects it here instead. This activity renders as a small floating
+             dialog showing battery levels, i.e. the tile "expanding" on hold. -->
+        <activity
+            android:name=".ui.BatteryInfoActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Wfanc.Dialog"
+            android:excludeFromRecents="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".tile.NoiseCancellingTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_off"
+            android:label="@string/tile_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+    </application>
+</manifest>

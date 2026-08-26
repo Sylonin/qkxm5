@@ -1,0 +1,20 @@
+# devenv / direnv
+.devenv/
+.devenv.flake.nix
+.direnv/
+
+# Android / Gradle
+*.iml
+.gradle/
+/local.properties
+.idea/
+.DS_Store
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# devenv-generated Android SDK user dirs
+/.android/

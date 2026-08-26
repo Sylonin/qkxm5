@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose draws its own Material3 theme (see ui/theme/Theme.kt); these platform themes
+         just need to set window-level behavior (no action bar, dialog chrome). The platform has
+         no built-in "DayNight" auto-switching theme, so day/night is handled the native way:
+         this file supplies the light parents, values-night/themes.xml supplies the dark ones. -->
+    <style name="Theme.Wfanc" parent="android:Theme.DeviceDefault.Light.NoActionBar" />
+
+    <style name="Theme.Wfanc.Dialog" parent="android:Theme.DeviceDefault.Light.Dialog">
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowCloseOnTouchOutside">true</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>
