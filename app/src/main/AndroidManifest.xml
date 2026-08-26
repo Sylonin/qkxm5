@@ -30,8 +30,9 @@
 
         <!-- Long-pressing the quick settings tile is a platform-level gesture: by default it
              opens the app's "App info" screen, but declaring ACTION_QS_TILE_PREFERENCES on an
-             activity redirects it here instead. This activity renders as a small floating
-             dialog showing battery levels, i.e. the tile "expanding" on hold. -->
+             activity redirects it here instead. Styled as a bottom-anchored sheet (see
+             BatteryInfoActivity), this is a best-effort fallback, not the primary UX — battery
+             levels are shown directly on the tile's label/subtitle at all times instead. -->
         <activity
             android:name=".ui.BatteryInfoActivity"
             android:exported="true"
