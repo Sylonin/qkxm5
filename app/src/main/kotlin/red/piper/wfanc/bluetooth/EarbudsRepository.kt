@@ -175,8 +175,8 @@ class EarbudsRepository(private val appContext: Context) {
             throw e
         }
 
-        scope.launch { collectPayloads(newConnection) }
-        watchForDisconnect(newConnection)
+        val payloadsJob = scope.launch { collectPayloads(newConnection) }
+        watchForDisconnect(newConnection, payloadsJob)
 
         try {
             withTimeout(HANDSHAKE_TIMEOUT_MS) { newConnection.send(Command.Init) }
@@ -193,9 +193,11 @@ class EarbudsRepository(private val appContext: Context) {
         newConnection
     }
 
-    private fun watchForDisconnect(target: EarbudsConnection) {
+    private fun watchForDisconnect(target: EarbudsConnection, payloadsJob: Job) {
         scope.launch {
             val cause = target.closed.await()
+            payloadsJob.cancel() // the SharedFlow this collects never completes on its own; without
+            // this every reconnect leaks a coroutine parked on a dead connection forever.
             connectionMutex.withLock {
                 if (connection === target) {
                     connection = null
