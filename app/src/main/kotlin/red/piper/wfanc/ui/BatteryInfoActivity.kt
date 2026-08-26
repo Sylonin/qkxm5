@@ -101,9 +101,9 @@ private fun BatteryPanelContent(repository: EarbudsRepository, onDismiss: () -> 
                     is ConnectionState.Failed -> Text(currentConnectionState.reason)
                     else -> Unit
                 }
-                BatteryLine(stringResource(R.string.battery_left), battery.left)
-                BatteryLine(stringResource(R.string.battery_right), battery.right)
-                BatteryLine(stringResource(R.string.battery_case), battery.case)
+                BatteryRow(stringResource(R.string.battery_left), battery.left)
+                BatteryRow(stringResource(R.string.battery_right), battery.right)
+                BatteryRow(stringResource(R.string.battery_case), battery.case)
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -116,13 +116,5 @@ private fun BatteryPanelContent(repository: EarbudsRepository, onDismiss: () -> 
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun BatteryLine(label: String, percent: Int?) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label)
-        Text(percent?.let { "$it%" } ?: stringResource(R.string.battery_unknown))
     }
 }

@@ -216,11 +216,3 @@ private fun BatteryCard(battery: EarbudsBatteryState, onRefresh: () -> Unit) {
         }
     }
 }
-
-@Composable
-private fun BatteryRow(label: String, percent: Int?) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label)
-        Text(percent?.let { "$it%" } ?: stringResource(R.string.battery_unknown))
-    }
-}
