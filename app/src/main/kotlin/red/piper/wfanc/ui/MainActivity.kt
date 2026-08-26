@@ -45,7 +45,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
 import red.piper.wfanc.bluetooth.AncMode
@@ -110,12 +112,12 @@ private fun MainScreen(repository: EarbudsRepository) {
             AncModeSelector(
                 current = ancMode,
                 enabled = hasBluetoothPermission,
-                onSelect = { mode -> scope.launch { runCatching { repository.setAncMode(mode) } } },
+                onSelect = { mode -> scope.launch { withContext(Dispatchers.IO) { runCatching { repository.setAncMode(mode) } } } },
             )
 
             BatteryCard(
                 battery = battery,
-                onRefresh = { scope.launch { runCatching { repository.refreshBatteryStatus() } } },
+                onRefresh = { scope.launch { withContext(Dispatchers.IO) { runCatching { repository.refreshBatteryStatus() } } } },
             )
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

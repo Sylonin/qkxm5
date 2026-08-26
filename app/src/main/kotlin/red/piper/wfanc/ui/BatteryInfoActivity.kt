@@ -25,7 +25,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
 import red.piper.wfanc.bluetooth.ConnectionState
@@ -107,7 +109,7 @@ private fun BatteryPanelContent(repository: EarbudsRepository, onDismiss: () -> 
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                 ) {
-                    TextButton(onClick = { scope.launch { runCatching { repository.refreshBatteryStatus() } } }) {
+                    TextButton(onClick = { scope.launch { withContext(Dispatchers.IO) { runCatching { repository.refreshBatteryStatus() } } } }) {
                         Text(stringResource(R.string.refresh_button))
                     }
                     TextButton(onClick = onDismiss) { Text(stringResource(R.string.close_button)) }
