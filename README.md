@@ -101,6 +101,33 @@ Frame format, opcodes and payload layouts are taken from
 Sony's own Android app. Only the ANC-set/get and battery-status commands this app needs were
 ported; the equalizer/codec/sound-pressure surface from that project was intentionally left out.
 
+## Battery usage
+
+No foreground service, `WorkManager` job, `AlarmManager` schedule, wake lock, or boot receiver
+exists anywhere in this app — nothing runs unless the Quick Settings tile is visible or an
+activity is in the foreground, and there's no polling: the ANC mode/battery `StateFlow`s only
+update from unsolicited notification frames the earbuds themselves push over the open socket
+(see `EarbudsConnection.handleFrame`), not a timer.
+
+The Bluetooth RFCOMM socket is the one thing that can meaningfully cost power (an open SPP
+connection keeps the local radio out of deep sniff/park power states), so its lifetime is kept as
+short as possible: `EarbudsRepository` is lease-counted (`acquire()`/`release()`, one lease per
+visible activity plus one while the QS panel is open) and closes the socket
+`IDLE_DISCONNECT_DELAY_MS` (20s) after the last lease is released, reopening it lazily on the
+next command.
+
+That still left one real drain vector: `onStartListening()`/`onStart()` call `refreshAll()`
+every time the QS panel opens or an activity comes to the foreground, which happens many times a
+day — and if the earbuds are off or out of range, each of those calls used to retry a full RFCOMM
+`connect()`, which can spend several seconds actively paging the peer over the radio before
+failing. `EarbudsRepository` now tracks `lastConnectFailureAtMs` and backs off new connection
+attempts for `CONNECT_FAILURE_COOLDOWN_MS` (15s) after any failure (`ensureConnected(force =
+false)`, the default) — merely viewing Quick Settings while the earbuds are unreachable now costs
+nothing beyond the first failed attempt in that window. An explicit tap
+(`NoiseCancellingTileService.onClick()` → `setAncMode()`) always calls
+`ensureConnected(force = true)` and bypasses the cooldown, since that's a deliberate, human-paced
+action rather than an ambient one.
+
 ## Known limitations
 
 - **compileSdk 37 depends on very fresh tooling.** AGP 9.2.0 requires Gradle 9.4.1+ (project

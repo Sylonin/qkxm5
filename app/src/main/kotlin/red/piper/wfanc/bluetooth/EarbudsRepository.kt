@@ -27,6 +27,17 @@ private const val TAG = "EarbudsRepository"
 private const val IDLE_DISCONNECT_DELAY_MS = 20_000L
 private const val HANDSHAKE_TIMEOUT_MS = 8_000L
 
+/**
+ * How long to hold off retrying a connection after it fails. Without this, every time the user
+ * merely *views* Quick Settings (or an activity comes to the foreground) while the earbuds are
+ * off/out of range, [ensureConnected] would spend several seconds paging the peer over the radio
+ * before giving up — and the QS panel can be opened dozens of times a day, all for a doomed
+ * attempt. Passive refreshes ([refreshAll]/[refreshAncStatus]/[refreshBatteryStatus]) back off
+ * during the cooldown instead of retrying; an explicit tap ([setAncMode]) always retries
+ * immediately since that's a deliberate, infrequent user action rather than an ambient one.
+ */
+private const val CONNECT_FAILURE_COOLDOWN_MS = 15_000L
+
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
     data object Connecting : ConnectionState
@@ -50,6 +61,8 @@ class EarbudsRepository(private val appContext: Context) {
     private var connection: EarbudsConnection? = null
     private var idleDisconnectJob: Job? = null
     private var leaseCount = 0
+
+    @Volatile private var lastConnectFailureAtMs = 0L
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -86,8 +99,10 @@ class EarbudsRepository(private val appContext: Context) {
         }
     }
 
+    /** Sets the ANC mode; always attempts a connection even during the failure cooldown, since
+     *  this only runs off an explicit tap rather than an ambient/repeated trigger. */
     suspend fun setAncMode(mode: AncMode) {
-        val conn = ensureConnected()
+        val conn = ensureConnected(force = true)
         conn.send(Command.SetAnc(mode = mode))
         _ancMode.value = mode // optimistic; reconciled once the status confirmation below arrives
         runCatching { conn.send(Command.GetAncStatus) }
@@ -115,10 +130,17 @@ class EarbudsRepository(private val appContext: Context) {
     }
 
     @Suppress("MissingPermission") // gated on hasBluetoothConnectPermission() below
-    private suspend fun ensureConnected(): EarbudsConnection = connectionMutex.withLock {
+    private suspend fun ensureConnected(force: Boolean = false): EarbudsConnection = connectionMutex.withLock {
         val existing = connection
         if (existing != null && !existing.closed.isCompleted) {
             return@withLock existing
+        }
+
+        if (!force) {
+            val sinceFailure = System.currentTimeMillis() - lastConnectFailureAtMs
+            if (lastConnectFailureAtMs != 0L && sinceFailure < CONNECT_FAILURE_COOLDOWN_MS) {
+                throw IOException("recent connection attempt failed; backing off")
+            }
         }
 
         if (!appContext.hasBluetoothConnectPermission()) {
@@ -130,6 +152,7 @@ class EarbudsRepository(private val appContext: Context) {
         val device = findPairedEarbuds() ?: run {
             val reason = "WF-1000XM5 isn't paired in Bluetooth settings"
             _connectionState.value = ConnectionState.Failed(reason)
+            lastConnectFailureAtMs = System.currentTimeMillis()
             throw IOException(reason)
         }
 
@@ -140,6 +163,7 @@ class EarbudsRepository(private val appContext: Context) {
             EarbudsConnection(socket)
         } catch (e: IOException) {
             _connectionState.value = ConnectionState.Failed(e.message ?: "couldn't open Bluetooth socket")
+            lastConnectFailureAtMs = System.currentTimeMillis()
             throw e
         }
 
@@ -151,10 +175,12 @@ class EarbudsRepository(private val appContext: Context) {
         } catch (e: Exception) {
             newConnection.close()
             _connectionState.value = ConnectionState.Failed(e.message ?: "handshake failed")
+            lastConnectFailureAtMs = System.currentTimeMillis()
             throw e
         }
 
         connection = newConnection
+        lastConnectFailureAtMs = 0L
         _connectionState.value = ConnectionState.Connected
         newConnection
     }
@@ -168,6 +194,9 @@ class EarbudsRepository(private val appContext: Context) {
                     _connectionState.value = if (cause == null) {
                         ConnectionState.Disconnected
                     } else {
+                        // An error mid-session (vs. our own clean idle-timeout close) suggests the
+                        // peer may be unreachable; back off the next passive reconnect attempt too.
+                        lastConnectFailureAtMs = System.currentTimeMillis()
                         ConnectionState.Failed(cause.message ?: "connection lost")
                     }
                 }
