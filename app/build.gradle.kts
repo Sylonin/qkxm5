@@ -6,6 +6,12 @@ plugins {
 }
 
 android {
+  // Populated by CI (see .gitlab-ci.yml) from the GitLab-managed release keystore. Absent
+  // locally, so `gradle assembleRelease` on a dev machine still falls back to debug signing
+  // below -- only CI ever produces a release-signed, distributable APK.
+  val releaseKeystoreFile = System.getenv("ANDROID_KEYSTORE_FILE")
+  val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+  val releaseKeystoreAlias = System.getenv("ANDROID_KEYSTORE_ALIAS")
   namespace = "red.piper.wfanc"
   compileSdk = 37
   buildToolsVersion = "37.0.0"
@@ -18,14 +24,28 @@ android {
     versionName = "1.0"
   }
 
+  signingConfigs {
+    if (
+        releaseKeystoreFile != null &&
+            releaseKeystorePassword != null &&
+            releaseKeystoreAlias != null
+    ) {
+      create("release") {
+        storeFile = file(releaseKeystoreFile)
+        storePassword = releaseKeystorePassword
+        keyAlias = releaseKeystoreAlias
+        // PKCS12 keystores (the JDK 21 keytool default used to generate this key) don't
+        // support a distinct key password -- it's always equal to the store password.
+        keyPassword = releaseKeystorePassword
+      }
+    }
+  }
+
   buildTypes {
     release {
       isMinifyEnabled = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      // Local/dev signing only: reuses the auto-generated debug keystore so this build is
-      // directly `adb install`-able (and can replace an existing debug install in place)
-      // without managing a dedicated key. Real distribution needs its own signing key.
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
     }
   }
 

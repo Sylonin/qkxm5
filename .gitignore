@@ -16,6 +16,12 @@ captures/
 *.apk
 *.aab
 
+# Release signing (real keystore lives outside the repo in a password manager and
+# is injected by GitLab CI as protected/masked variables — never committed here)
+*.jks
+*.keystore
+keystore.properties
+
 # devenv-generated Android SDK user dirs
 /.android/
 

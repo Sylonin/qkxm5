@@ -1,0 +1,45 @@
+stages:
+  - check
+  - build
+  - release
+variables:
+  NIX_CONFIG: "experimental-features = nix-command flakes"
+.devenv: &install_devenv
+  - nix profile install nixpkgs#devenv
+fmt:
+  stage: check
+  image: nixos/nix:2.24.10
+  before_script: *install_devenv
+  script:
+    - devenv shell -- treefmt --ci
+build:
+  stage: build
+  image: nixos/nix:2.24.10
+  before_script: *install_devenv
+  script:
+    - devenv shell -- gradle testDebugUnitTest assembleDebug
+  artifacts:
+    when: always
+    paths:
+      - app/build/outputs/apk/debug/*.apk
+      - app/build/reports
+    expire_in: 1 week
+# Real, distributable release signing. Restricted to `v*` tags (a protected tag pattern —
+# Maintainer-only to create) so the release keystore variables are only ever exposed to a
+# pipeline the maintainer deliberately triggered, never to an arbitrary branch/MR pipeline.
+release:
+  stage: release
+  image: nixos/nix:2.24.10
+  before_script:
+    - *install_devenv
+    - echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$CI_PROJECT_DIR/release.jks"
+  script:
+    - ANDROID_KEYSTORE_FILE="$CI_PROJECT_DIR/release.jks" devenv shell -- gradle assembleRelease
+  after_script:
+    - rm -f "$CI_PROJECT_DIR/release.jks"
+  artifacts:
+    paths:
+      - app/build/outputs/apk/release/*.apk
+    expire_in: never
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
