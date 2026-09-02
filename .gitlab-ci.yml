@@ -3,19 +3,18 @@ stages:
   - build
   - release
 variables:
-  NIX_CONFIG: "experimental-features = nix-command flakes"
-".devenv": &install_devenv
-  - nix profile install nixpkgs#devenv --impure
+  # Official devenv image (github.com/cachix/devenv#containers) -- devenv is pre-installed,
+  # unlike a bare nixos/nix image. v2.2.2 is a genuine multi-arch manifest (amd64+arm64);
+  # avoid the `latest` tag, which has pointed at an arm64-only image before (cachix/devenv#2290).
+  DEVENV_IMAGE: "ghcr.io/cachix/devenv/devenv:v2.2.2"
 fmt:
   stage: check
-  image: nixos/nix:2.24.10
-  before_script: *install_devenv
+  image: $DEVENV_IMAGE
   script:
     - devenv shell -- treefmt --ci
 build:
   stage: build
-  image: nixos/nix:2.24.10
-  before_script: *install_devenv
+  image: $DEVENV_IMAGE
   script:
     - devenv shell -- gradle testDebugUnitTest assembleDebug
   artifacts:
@@ -29,9 +28,8 @@ build:
 # pipeline the maintainer deliberately triggered, never to an arbitrary branch/MR pipeline.
 release:
   stage: release
-  image: nixos/nix:2.24.10
+  image: $DEVENV_IMAGE
   before_script:
-    - *install_devenv
     - echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$CI_PROJECT_DIR/release.jks"
   script:
     - ANDROID_KEYSTORE_FILE="$CI_PROJECT_DIR/release.jks" devenv shell -- gradle assembleRelease
