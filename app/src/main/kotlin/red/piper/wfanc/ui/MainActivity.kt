@@ -87,6 +87,7 @@ private fun MainScreen(repository: EarbudsRepository) {
   val ancMode by repository.ancMode.collectAsStateWithLifecycle()
   val battery by repository.battery.collectAsStateWithLifecycle()
   val scope = rememberCoroutineScope()
+  val tileName = stringResource(R.string.tile_name)
 
   var hasBluetoothPermission by remember { mutableStateOf(context.hasBluetoothConnectPermission()) }
   val permissionLauncher =
@@ -124,7 +125,7 @@ private fun MainScreen(repository: EarbudsRepository) {
               val statusBarManager = context.getSystemService(StatusBarManager::class.java)
               statusBarManager?.requestAddTileService(
                   ComponentName(context, NoiseCancellingTileService::class.java),
-                  context.getString(R.string.tile_name),
+                  tileName,
                   Icon.createWithResource(context, R.drawable.ic_tile_noise_cancelling),
                   ContextCompat.getMainExecutor(context),
               ) {}

@@ -16,7 +16,7 @@ build:
   stage: build
   image: $DEVENV_IMAGE
   script:
-    - devenv shell -- gradle testDebugUnitTest assembleDebug
+    - devenv shell -- gradle testDebugUnitTest lintDebug assembleDebug
   artifacts:
     when: always
     paths:
