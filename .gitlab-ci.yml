@@ -4,8 +4,8 @@ stages:
   - release
 variables:
   NIX_CONFIG: "experimental-features = nix-command flakes"
-.devenv: &install_devenv
-  - nix profile install nixpkgs#devenv
+".devenv": &install_devenv
+  - nix profile install nixpkgs#devenv --impure
 fmt:
   stage: check
   image: nixos/nix:2.24.10
