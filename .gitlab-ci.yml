@@ -7,14 +7,41 @@ variables:
   # unlike a bare nixos/nix image. v2.2.2 is a genuine multi-arch manifest (amd64+arm64);
   # avoid the `latest` tag, which has pointed at an arm64-only image before (cachix/devenv#2290).
   DEVENV_IMAGE: "ghcr.io/cachix/devenv/devenv:v2.2.2"
+  GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle-ci"
+# /nix/store alone does nothing without /nix/var/nix/db (the sqlite path-validity registry) --
+# without it Nix doesn't trust the restored store paths and re-fetches everything anyway.
+# Keyed on devenv.lock so a dependency bump invalidates the cache instead of silently reusing
+# stale packages. Runner is a single persistent VPS (not Kubernetes), so the cache genuinely
+# survives between jobs/pipelines.
+.nix_cache: &nix_cache
+  key:
+    files:
+      - devenv.lock
+    prefix: nix-store
+  paths:
+    - /nix/store
+    - /nix/var/nix/db
+.gradle_cache: &gradle_cache
+  key:
+    files:
+      - gradle/libs.versions.toml
+      - app/build.gradle.kts
+    prefix: gradle-deps
+  paths:
+    - .gradle-ci
 fmt:
   stage: check
   image: $DEVENV_IMAGE
+  cache:
+    - *nix_cache
   script:
     - devenv shell -- treefmt --ci
 build:
   stage: build
   image: $DEVENV_IMAGE
+  cache:
+    - *nix_cache
+    - *gradle_cache
   script:
     - devenv shell -- gradle testDebugUnitTest lintDebug assembleDebug
   artifacts:
@@ -29,6 +56,9 @@ build:
 release:
   stage: release
   image: $DEVENV_IMAGE
+  cache:
+    - *nix_cache
+    - *gradle_cache
   before_script:
     - echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$CI_PROJECT_DIR/release.jks"
   script:
