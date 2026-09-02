@@ -9,19 +9,18 @@ variables:
   # avoid the `latest` tag, which has pointed at an arm64-only image before (cachix/devenv#2290).
   DEVENV_IMAGE: "ghcr.io/cachix/devenv/devenv:v2.2.2"
   GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle-ci"
-# /nix/store alone does nothing without /nix/var/nix/db (the sqlite path-validity registry) --
-# without it Nix doesn't trust the restored store paths and re-fetches everything anyway.
-# Keyed on devenv.lock so a dependency bump invalidates the cache instead of silently reusing
-# stale packages. Runner is a single persistent VPS (not Kubernetes), so the cache genuinely
-# survives between jobs/pipelines.
-.nix_cache: &nix_cache
-  key:
-    files:
-      - devenv.lock
-    prefix: nix-store
-  paths:
-    - /nix/store
-    - /nix/var/nix/db
+  ATTIC_CACHE: "ci-qkxm5"
+# GitLab's own runner-local cache can't hold /nix/store (paths outside $CI_PROJECT_DIR are
+# rejected -- "artifact path is not a subpath of project directory" -- confirmed empirically,
+# every run logged "No files to cache"). Nix toolchain caching instead goes through a
+# self-hosted Attic binary cache (URL in the ATTIC_ENDPOINT CI/CD variable): log in, point Nix's
+# substituters at it, then watch-store pushes every new store path as it's fetched/built
+# during the job. ATTIC_TOKEN is a protected+masked CI/CD variable scoped to the `ci-*`
+# cache namespace only (can't touch other caches on this server).
+.attic_login: &attic_login |
+  nix shell nixpkgs#attic-client --command attic login ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+  nix shell nixpkgs#attic-client --command attic use "ci:$ATTIC_CACHE"
+  nix shell nixpkgs#attic-client --command attic watch-store "ci:$ATTIC_CACHE" &
 .gradle_cache: &gradle_cache
   key:
     files:
@@ -33,16 +32,17 @@ variables:
 fmt:
   stage: check
   image: $DEVENV_IMAGE
-  cache:
-    - *nix_cache
+  before_script:
+    - *attic_login
   script:
     - devenv shell -- treefmt --ci
 build:
   stage: build
   image: $DEVENV_IMAGE
   cache:
-    - *nix_cache
     - *gradle_cache
+  before_script:
+    - *attic_login
   script:
     - devenv shell -- gradle testDebugUnitTest lintDebug assembleDebug
   artifacts:
@@ -58,9 +58,9 @@ release:
   stage: release
   image: $DEVENV_IMAGE
   cache:
-    - *nix_cache
     - *gradle_cache
   before_script:
+    - *attic_login
     - echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$CI_PROJECT_DIR/release.jks"
   script:
     - ANDROID_KEYSTORE_FILE="$CI_PROJECT_DIR/release.jks" devenv shell -- gradle assembleRelease
