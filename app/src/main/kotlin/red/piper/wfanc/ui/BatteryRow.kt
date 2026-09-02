@@ -9,11 +9,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import red.piper.wfanc.R
 
-/** A label/percentage line shared by [MainActivity]'s battery card and [BatteryInfoActivity]'s panel. */
+/**
+ * A label/percentage line shared by [MainActivity]'s battery card and [BatteryInfoActivity]'s
+ * panel.
+ */
 @Composable
 fun BatteryRow(label: String, percent: Int?) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label)
-        Text(percent?.let { "$it%" } ?: stringResource(R.string.battery_unknown))
-    }
+  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    Text(label)
+    Text(percent?.let { "$it%" } ?: stringResource(R.string.battery_unknown))
+  }
 }

@@ -57,160 +57,176 @@ import red.piper.wfanc.tile.NoiseCancellingTileService
 import red.piper.wfanc.ui.theme.WfancTheme
 
 class MainActivity : ComponentActivity() {
-    private val repository by lazy { (application as WfancApp).earbudsRepository }
+  private val repository by lazy { (application as WfancApp).earbudsRepository }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent {
-            WfancTheme {
-                Surface { MainScreen(repository) }
-            }
-        }
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    setContent {
+      WfancTheme {
+        Surface { MainScreen(repository) }
+      }
     }
+  }
 
-    override fun onStart() {
-        super.onStart()
-        repository.acquireAndRefresh(lifecycleScope)
-    }
+  override fun onStart() {
+    super.onStart()
+    repository.acquireAndRefresh(lifecycleScope)
+  }
 
-    override fun onStop() {
-        repository.release()
-        super.onStop()
-    }
+  override fun onStop() {
+    repository.release()
+    super.onStop()
+  }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainScreen(repository: EarbudsRepository) {
-    val context = LocalContext.current
-    val connectionState by repository.connectionState.collectAsStateWithLifecycle()
-    val ancMode by repository.ancMode.collectAsStateWithLifecycle()
-    val battery by repository.battery.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
+  val context = LocalContext.current
+  val connectionState by repository.connectionState.collectAsStateWithLifecycle()
+  val ancMode by repository.ancMode.collectAsStateWithLifecycle()
+  val battery by repository.battery.collectAsStateWithLifecycle()
+  val scope = rememberCoroutineScope()
 
-    var hasBluetoothPermission by remember { mutableStateOf(context.hasBluetoothConnectPermission()) }
-    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+  var hasBluetoothPermission by remember { mutableStateOf(context.hasBluetoothConnectPermission()) }
+  val permissionLauncher =
+      rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasBluetoothPermission = granted
-    }
+      }
 
-    Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.app_name)) }) }) { padding ->
-        Column(
-            modifier = Modifier
-                .padding(padding)
-                .padding(16.dp)
-                .fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+  Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.app_name)) }) }) { padding ->
+    Column(
+        modifier = Modifier.padding(padding).padding(16.dp).fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+      if (!hasBluetoothPermission) {
+        PermissionCard(
+            onGrant = { permissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT) }
+        )
+      }
+
+      ConnectionStatusCard(connectionState)
+
+      AncModeSelector(
+          current = ancMode,
+          enabled = hasBluetoothPermission,
+          onSelect = { mode -> scope.launch { runCatching { repository.setAncMode(mode) } } },
+      )
+
+      BatteryCard(
+          battery = battery,
+          onRefresh = { scope.launch { runCatching { repository.refreshBatteryStatus() } } },
+      )
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        OutlinedButton(
+            onClick = {
+              val statusBarManager = context.getSystemService(StatusBarManager::class.java)
+              statusBarManager?.requestAddTileService(
+                  ComponentName(context, NoiseCancellingTileService::class.java),
+                  context.getString(R.string.tile_name),
+                  Icon.createWithResource(context, R.drawable.ic_tile_noise_cancelling),
+                  ContextCompat.getMainExecutor(context),
+              ) {}
+            }
         ) {
-            if (!hasBluetoothPermission) {
-                PermissionCard(onGrant = { permissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT) })
-            }
-
-            ConnectionStatusCard(connectionState)
-
-            AncModeSelector(
-                current = ancMode,
-                enabled = hasBluetoothPermission,
-                onSelect = { mode -> scope.launch { runCatching { repository.setAncMode(mode) } } },
-            )
-
-            BatteryCard(
-                battery = battery,
-                onRefresh = { scope.launch { runCatching { repository.refreshBatteryStatus() } } },
-            )
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                OutlinedButton(onClick = {
-                    val statusBarManager = context.getSystemService(StatusBarManager::class.java)
-                    statusBarManager?.requestAddTileService(
-                        ComponentName(context, NoiseCancellingTileService::class.java),
-                        context.getString(R.string.tile_name),
-                        Icon.createWithResource(context, R.drawable.ic_tile_noise_cancelling),
-                        ContextCompat.getMainExecutor(context),
-                    ) {}
-                }) { Text(stringResource(R.string.add_tile_button)) }
-            }
-
-            Text(stringResource(R.string.long_press_hint), style = MaterialTheme.typography.bodySmall)
+          Text(stringResource(R.string.add_tile_button))
         }
+      }
+
+      Text(stringResource(R.string.long_press_hint), style = MaterialTheme.typography.bodySmall)
     }
+  }
 }
 
 @Composable
 private fun PermissionCard(onGrant: () -> Unit) {
-    ElevatedCard {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.permission_rationale))
-            Button(onClick = onGrant) { Text(stringResource(R.string.grant_permission_button)) }
-        }
+  ElevatedCard {
+    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Text(stringResource(R.string.permission_rationale))
+      Button(onClick = onGrant) { Text(stringResource(R.string.grant_permission_button)) }
     }
+  }
 }
 
 @Composable
 private fun ConnectionStatusCard(state: ConnectionState) {
-    val (label, color) = when (state) {
-        ConnectionState.Connected -> stringResource(R.string.status_connected) to MaterialTheme.colorScheme.primary
-        ConnectionState.Connecting -> stringResource(R.string.status_connecting) to MaterialTheme.colorScheme.tertiary
-        ConnectionState.Disconnected -> stringResource(R.string.status_disconnected) to MaterialTheme.colorScheme.outline
+  val (label, color) =
+      when (state) {
+        ConnectionState.Connected ->
+            stringResource(R.string.status_connected) to MaterialTheme.colorScheme.primary
+        ConnectionState.Connecting ->
+            stringResource(R.string.status_connecting) to MaterialTheme.colorScheme.tertiary
+        ConnectionState.Disconnected ->
+            stringResource(R.string.status_disconnected) to MaterialTheme.colorScheme.outline
         is ConnectionState.Failed -> state.reason to MaterialTheme.colorScheme.error
+      }
+  ElevatedCard {
+    Row(
+        modifier = Modifier.padding(16.dp).fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Box(
+          modifier = Modifier.size(12.dp).background(color = color, shape = CircleShape),
+      ) {}
+      Text(label)
     }
-    ElevatedCard {
-        Row(
-            modifier = Modifier
-                .padding(16.dp)
-                .fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(12.dp)
-                    .background(color = color, shape = CircleShape),
-            ) {}
-            Text(label)
-        }
-    }
+  }
 }
 
 @Composable
 private fun AncModeSelector(current: AncMode?, enabled: Boolean, onSelect: (AncMode) -> Unit) {
-    ElevatedCard {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.anc_mode_title), style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AncModeOption(AncMode.OFF, R.string.anc_off, current, enabled, onSelect)
-                AncModeOption(AncMode.NOISE_CANCELLING, R.string.anc_noise_cancelling, current, enabled, onSelect)
-                AncModeOption(AncMode.AMBIENT_SOUND, R.string.anc_ambient_sound, current, enabled, onSelect)
-            }
-        }
+  ElevatedCard {
+    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Text(stringResource(R.string.anc_mode_title), style = MaterialTheme.typography.titleMedium)
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        AncModeOption(AncMode.OFF, R.string.anc_off, current, enabled, onSelect)
+        AncModeOption(
+            AncMode.NOISE_CANCELLING,
+            R.string.anc_noise_cancelling,
+            current,
+            enabled,
+            onSelect,
+        )
+        AncModeOption(AncMode.AMBIENT_SOUND, R.string.anc_ambient_sound, current, enabled, onSelect)
+      }
     }
+  }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AncModeOption(mode: AncMode, labelRes: Int, current: AncMode?, enabled: Boolean, onSelect: (AncMode) -> Unit) {
-    FilterChip(
-        selected = current == mode,
-        enabled = enabled,
-        onClick = { onSelect(mode) },
-        label = { Text(stringResource(labelRes)) },
-    )
+private fun AncModeOption(
+    mode: AncMode,
+    labelRes: Int,
+    current: AncMode?,
+    enabled: Boolean,
+    onSelect: (AncMode) -> Unit,
+) {
+  FilterChip(
+      selected = current == mode,
+      enabled = enabled,
+      onClick = { onSelect(mode) },
+      label = { Text(stringResource(labelRes)) },
+  )
 }
 
 @Composable
 private fun BatteryCard(battery: EarbudsBatteryState, onRefresh: () -> Unit) {
-    ElevatedCard {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.battery_title), style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = onRefresh) { Text(stringResource(R.string.refresh_button)) }
-            }
-            BatteryRow(stringResource(R.string.battery_left), battery.left)
-            BatteryRow(stringResource(R.string.battery_right), battery.right)
-            BatteryRow(stringResource(R.string.battery_case), battery.case)
-        }
+  ElevatedCard {
+    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(stringResource(R.string.battery_title), style = MaterialTheme.typography.titleMedium)
+        TextButton(onClick = onRefresh) { Text(stringResource(R.string.refresh_button)) }
+      }
+      BatteryRow(stringResource(R.string.battery_left), battery.left)
+      BatteryRow(stringResource(R.string.battery_right), battery.right)
+      BatteryRow(stringResource(R.string.battery_case), battery.case)
     }
+  }
 }

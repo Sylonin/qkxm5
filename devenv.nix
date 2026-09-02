@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ pkgs, config, ... }:
 
 {
   # Kotlin + Jetpack Compose Android app, built with the system Gradle from this shell
@@ -21,11 +21,45 @@
   # would shadow the one below on PATH and break the AGP 9.2 minimum-Gradle-version check, so
   # the Kotlin CLI/LSP and Gradle are listed explicitly here instead.
   # AGP 9.2.0 requires Gradle 9.4.1+; nixpkgs' default `gradle` alias currently tracks 8.x.
-  packages = [ pkgs.kotlin pkgs.kotlin-language-server pkgs.gradle_9 ];
+  packages = [
+    pkgs.kotlin
+    pkgs.kotlin-language-server
+    pkgs.gradle_9
+  ];
 
   languages.java = {
     enable = true;
     jdk.package = pkgs.jdk21;
+  };
+
+  claude.code = {
+    enable = true; # required — mcpServers is nested under this, defaults to disabled
+    mcpServers.devenv = {
+      type = "stdio";
+      command = "devenv";
+      args = [ "mcp" ];
+      env = {
+        DEVENV_ROOT = config.devenv.root;
+      };
+    };
+  };
+
+  treefmt = {
+    enable = true;
+    config.programs = {
+      # .kt / .kts
+      ktfmt.enable = true;
+      # devenv.nix
+      nixfmt.enable = true;
+      # devenv.yaml
+      yamlfmt.enable = true;
+      # gradle/libs.versions.toml
+      taplo.enable = true;
+      # README.md
+      mdformat.enable = true;
+      # Android manifest/res XML
+      xmllint.enable = true;
+    };
   };
 
   enterShell = ''

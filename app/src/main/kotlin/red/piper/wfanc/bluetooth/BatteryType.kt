@@ -6,15 +6,17 @@ package red.piper.wfanc.bluetooth
  * [HEADPHONES] since the earbuds echo that byte in some headphone-battery replies.
  */
 enum class BatteryType(val byte: Byte) {
-    HEADPHONES(0x1),
-    CASE(0xa),
-    ;
+  HEADPHONES(0x1),
+  CASE(0xa),
+  ;
 
-    companion object {
-        fun fromResponseByte(byte: Byte): BatteryType? = when (byte.toInt() and 0xff) {
-            0x1, 0x9 -> HEADPHONES
-            0xa -> CASE
-            else -> null
+  companion object {
+    fun fromResponseByte(byte: Byte): BatteryType? =
+        when (byte.toInt() and 0xff) {
+          0x1,
+          0x9 -> HEADPHONES
+          0xa -> CASE
+          else -> null
         }
-    }
+  }
 }

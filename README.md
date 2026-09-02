@@ -121,8 +121,7 @@ every time the QS panel opens or an activity comes to the foreground, which happ
 day — and if the earbuds are off or out of range, each of those calls used to retry a full RFCOMM
 `connect()`, which can spend several seconds actively paging the peer over the radio before
 failing. `EarbudsRepository` now tracks `lastConnectFailureAtMs` and backs off new connection
-attempts for `CONNECT_FAILURE_COOLDOWN_MS` (15s) after any failure (`ensureConnected(force =
-false)`, the default) — merely viewing Quick Settings while the earbuds are unreachable now costs
+attempts for `CONNECT_FAILURE_COOLDOWN_MS` (15s) after any failure (`ensureConnected(force = false)`, the default) — merely viewing Quick Settings while the earbuds are unreachable now costs
 nothing beyond the first failed attempt in that window. An explicit tap
 (`NoiseCancellingTileService.onClick()` → `setAncMode()`) always calls
 `ensureConnected(force = true)` and bypasses the cooldown, since that's a deliberate, human-paced
@@ -148,16 +147,14 @@ action rather than an ambient one.
   `Connected`, which — combined with real earbud hardware dropping the idle RFCOMM link
   periodically — made the tile permanently grey and untappable, with long-press to
   `BatteryInfoActivity` as the only remaining way to force a reconnect. Disconnected/connecting/
-  failed states now all map to `STATE_INACTIVE`, so a tap can always retry the connection (`
-  onClick()` already lazily reconnects via `EarbudsRepository.ensureConnected()` and falls back
+  failed states now all map to `STATE_INACTIVE`, so a tap can always retry the connection (` onClick()` already lazily reconnects via `EarbudsRepository.ensureConnected()` and falls back
   to opening the app if that fails).
 
 ## Verification
 
 `devenv shell -- gradle assembleDebug`/`installDebug` were run to successful builds throughout
 development, most recently installing onto a real phone running Android 17
-(`aapt2 dump badging` confirms `compileSdkVersion='37' compileSdkVersionCodename='17'`; `adb
-shell pm list packages` / `dumpsys package` confirm `red.piper.wfanc` installed). The
+(`aapt2 dump badging` confirms `compileSdkVersion='37' compileSdkVersionCodename='17'`; `adb shell pm list packages` / `dumpsys package` confirm `red.piper.wfanc` installed). The
 `TileService` API surface claims above are grounded in `javap` output from the real API 37
 `android.jar`, not documentation guesses. What was **not** independently re-verified on-device
 by this agent: the tile's live visual behavior (label/subtitle rendering, state transitions,

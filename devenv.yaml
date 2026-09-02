@@ -1,7 +1,11 @@
+# yaml-language-server: $schema=https://devenv.sh/devenv.schema.json
 inputs:
   nixpkgs:
     url: github:cachix/devenv-nixpkgs/rolling
-
-# Android SDK packages (platform, build-tools, ...) are unfree.
+  treefmt-nix:
+    url: github:numtide/treefmt-nix
+    inputs:
+      nixpkgs:
+        follows: nixpkgs
 nixpkgs:
   allow_unfree: true

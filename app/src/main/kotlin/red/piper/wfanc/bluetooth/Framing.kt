@@ -25,18 +25,23 @@ private val ESCAPE_UNMASK: Int = ESCAPE_MASK.inv() and 0xff
 
 /** Message type discriminator carried in byte 2 of every frame. */
 enum class MessageType(val byte: Byte) {
-    ACK(0x1),
-    COMMAND1(0xc),
-    COMMAND2(0xe),
-    ;
+  ACK(0x1),
+  COMMAND1(0xc),
+  COMMAND2(0xe),
+  ;
 
-    companion object {
-        fun fromByte(byte: Byte): MessageType? = entries.firstOrNull { it.byte == byte }
-    }
+  companion object {
+    fun fromByte(byte: Byte): MessageType? = entries.firstOrNull { it.byte == byte }
+  }
 }
 
 /** A fully decoded, unescaped frame received from the earbuds. */
-data class Frame(val kind: MessageType?, val seqNum: Int, val payload: ByteArray, val checksumValid: Boolean)
+data class Frame(
+    val kind: MessageType?,
+    val seqNum: Int,
+    val payload: ByteArray,
+    val checksumValid: Boolean,
+)
 
 /**
  * Thrown when the byte stream desyncs from a frame boundary (e.g. a dropped/garbled byte). The
@@ -45,94 +50,96 @@ data class Frame(val kind: MessageType?, val seqNum: Int, val payload: ByteArray
 class FrameSyncException(message: String) : IOException(message)
 
 private fun checksum(bytes: ByteArray): Byte {
-    var sum = 0
-    for (b in bytes) sum += b.toInt() and 0xff
-    return sum.toByte()
+  var sum = 0
+  for (b in bytes) sum += b.toInt() and 0xff
+  return sum.toByte()
 }
 
 /** Serializes [messageType]/[seqNumber]/[payload] into a full, escaped, checksummed wire frame. */
 fun encodeFrame(messageType: MessageType, seqNumber: Int, payload: ByteArray): ByteArray {
-    val body = ByteArray(6 + payload.size)
-    body[0] = messageType.byte
-    body[1] = seqNumber.toByte()
-    val length = payload.size
-    body[2] = (length ushr 24).toByte()
-    body[3] = (length ushr 16).toByte()
-    body[4] = (length ushr 8).toByte()
-    body[5] = length.toByte()
-    payload.copyInto(body, destinationOffset = 6)
+  val body = ByteArray(6 + payload.size)
+  body[0] = messageType.byte
+  body[1] = seqNumber.toByte()
+  val length = payload.size
+  body[2] = (length ushr 24).toByte()
+  body[3] = (length ushr 16).toByte()
+  body[4] = (length ushr 8).toByte()
+  body[5] = length.toByte()
+  payload.copyInto(body, destinationOffset = 6)
 
-    val out = ByteArrayOutputStream(body.size + 4)
-    out.write(HEADER.toInt())
-    for (b in body) out.writeEscaped(b)
-    out.writeEscaped(checksum(body))
-    out.write(TRAILER.toInt())
-    return out.toByteArray()
+  val out = ByteArrayOutputStream(body.size + 4)
+  out.write(HEADER.toInt())
+  for (b in body) out.writeEscaped(b)
+  out.writeEscaped(checksum(body))
+  out.write(TRAILER.toInt())
+  return out.toByteArray()
 }
 
 private fun ByteArrayOutputStream.writeEscaped(byte: Byte) {
-    if (byte == HEADER || byte == TRAILER || byte == ESCAPE) {
-        write(ESCAPE.toInt())
-        write(byte.toInt() and ESCAPE_MASK)
-    } else {
-        write(byte.toInt())
-    }
+  if (byte == HEADER || byte == TRAILER || byte == ESCAPE) {
+    write(ESCAPE.toInt())
+    write(byte.toInt() and ESCAPE_MASK)
+  } else {
+    write(byte.toInt())
+  }
 }
 
 /**
  * Incrementally decodes the byte-stuffed, length-prefixed frame format described above. Feed raw
- * bytes as they arrive off the socket; [feed] returns a completed [Frame] once one full message
- * has been received, or `null` while more bytes are still needed.
+ * bytes as they arrive off the socket; [feed] returns a completed [Frame] once one full message has
+ * been received, or `null` while more bytes are still needed.
  */
 class FrameDecoder {
-    private val buffer = ByteArrayOutputStream(32)
-    private var pendingEscape = false
-    private var messageLength: Int? = null
+  private val buffer = ByteArrayOutputStream(32)
+  private var pendingEscape = false
+  private var messageLength: Int? = null
 
-    fun feed(rawByte: Byte): Frame? {
-        var byte = rawByte
-        if (pendingEscape) {
-            byte = (byte.toInt() or ESCAPE_UNMASK).toByte()
-            pendingEscape = false
-        } else if (byte == ESCAPE) {
-            pendingEscape = true
-            return null
-        }
-
-        if (buffer.size() == 0 && byte != HEADER) {
-            throw FrameSyncException(
-                "expected frame header 0x%02x, got 0x%02x".format(HEADER.toInt() and 0xff, byte.toInt() and 0xff),
-            )
-        }
-        buffer.write(byte.toInt())
-
-        if (buffer.size() == 7) {
-            val head = buffer.toByteArray()
-            messageLength = ((head[3].toInt() and 0xff) shl 24) or
-                ((head[4].toInt() and 0xff) shl 16) or
-                ((head[5].toInt() and 0xff) shl 8) or
-                (head[6].toInt() and 0xff)
-        }
-
-        // +7 for header..length, +2 for checksum+trailer.
-        val needed = messageLength?.let { it + 7 + 2 - buffer.size() }
-        return if (needed != null && needed <= 0) finishFrame() else null
+  fun feed(rawByte: Byte): Frame? {
+    var byte = rawByte
+    if (pendingEscape) {
+      byte = (byte.toInt() or ESCAPE_UNMASK).toByte()
+      pendingEscape = false
+    } else if (byte == ESCAPE) {
+      pendingEscape = true
+      return null
     }
 
-    private fun finishFrame(): Frame {
-        val bytes = buffer.toByteArray()
-        val kind = MessageType.fromByte(bytes[1])
-        val seqNum = bytes[2].toInt() and 0xff
-        val payload = bytes.copyOfRange(7, bytes.size - 2)
-        val storedChecksum = bytes[bytes.size - 2]
-        val computedChecksum = checksum(bytes.copyOfRange(1, bytes.size - 2))
-        reset()
-        return Frame(kind, seqNum, payload, checksumValid = storedChecksum == computedChecksum)
+    if (buffer.size() == 0 && byte != HEADER) {
+      throw FrameSyncException(
+          "expected frame header 0x%02x, got 0x%02x"
+              .format(HEADER.toInt() and 0xff, byte.toInt() and 0xff),
+      )
+    }
+    buffer.write(byte.toInt())
+
+    if (buffer.size() == 7) {
+      val head = buffer.toByteArray()
+      messageLength =
+          ((head[3].toInt() and 0xff) shl 24) or
+              ((head[4].toInt() and 0xff) shl 16) or
+              ((head[5].toInt() and 0xff) shl 8) or
+              (head[6].toInt() and 0xff)
     }
 
-    private fun reset() {
-        buffer.reset()
-        messageLength = null
-        pendingEscape = false
-    }
+    // +7 for header..length, +2 for checksum+trailer.
+    val needed = messageLength?.let { it + 7 + 2 - buffer.size() }
+    return if (needed != null && needed <= 0) finishFrame() else null
+  }
+
+  private fun finishFrame(): Frame {
+    val bytes = buffer.toByteArray()
+    val kind = MessageType.fromByte(bytes[1])
+    val seqNum = bytes[2].toInt() and 0xff
+    val payload = bytes.copyOfRange(7, bytes.size - 2)
+    val storedChecksum = bytes[bytes.size - 2]
+    val computedChecksum = checksum(bytes.copyOfRange(1, bytes.size - 2))
+    reset()
+    return Frame(kind, seqNum, payload, checksumValid = storedChecksum == computedChecksum)
+  }
+
+  private fun reset() {
+    buffer.reset()
+    messageLength = null
+    pendingEscape = false
+  }
 }
