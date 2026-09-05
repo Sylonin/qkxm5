@@ -1,130 +1,265 @@
-# AGENTS.md
+# Repository Guidelines
 
-Android app (Kotlin + Jetpack Compose) controlling a Sony WF-1000XM5 over Bluetooth Classic
-RFCOMM: a Quick Settings tile for noise-control mode, and custom per-gesture touch-sensor actions
-(launch any app on tap/double-tap/triple-tap/hold, per earbud). See `README.md` for the
-user-facing feature writeup, tile long-press limitations, and battery-usage design; this file is
-the agent-facing map plus the wire protocol, which the README only summarizes.
+Android app (Kotlin + Jetpack Compose, package `red.piper.wfanc`) controlling a Sony WF-1000XM5
+over Bluetooth Classic RFCOMM: a Quick Settings tile for noise-control mode, and custom
+per-gesture touch-sensor actions (launch any app on tap/double-tap/triple-tap/hold, per earbud).
+`README.md` is the user-facing feature writeup (tile long-press limitations, battery-usage
+design); this file is the agent-facing map plus the wire protocol.
 
-## Environment
+## Project Overview
 
-Nix + devenv, wired via direnv (`direnv allow`). Provisions Android SDK (platform 37, build-tools
-37.0.0), JDK 21, Gradle 9.5.1 (`pkgs.gradle_9` explicitly — do **not** add
-`languages.kotlin.enable`, it shadows this with nixpkgs' 8.x `gradle` alias and breaks AGP 9.2's
-minimum-Gradle check; see `devenv.nix` comments). No emulator/NDK: this app only ever talks to
-real hardware over RFCOMM.
+- Talks only to an already-bonded `WF-1000XM5*` device over an RFCOMM SPP socket — never scans or
+  pairs. No emulator/NDK usage: this app has no native code and the emulator can't do real
+  Bluetooth Classic.
+- Two independently useful features share one Bluetooth transport (`EarbudsRepository`):
+  1. **Noise-control Quick Settings tile** — cycles Off → Noise Cancelling → Ambient Sound → Off;
+     mode + both-earbud battery levels always shown on the tile label/subtitle (no gesture
+     required, since `TileService` has no long-press callback — see "Quick Settings tile
+     long-press" in `README.md`).
+  1. **Custom touch-sensor tap actions** — binds any installed app to any of the 8 physical
+     touch-sensor gestures via a background foreground service, independent of any tile/activity
+     being visible.
+- No native theme DayNight mechanism is used (that's an AppCompat/Material-library concept, not
+  available at minSdk 31 native theme level) — day/night is `res/values/themes.xml` +
+  `res/values-night/themes.xml` overriding `android:Theme.DeviceDefault.*` parents directly.
 
-```
-devenv shell -- gradle assembleDebug         # app/build/outputs/apk/debug/app-debug.apk
-devenv shell -- gradle testDebugUnitTest     # JVM unit tests (bluetooth/ codec + enums)
-devenv shell -- gradle lintDebug
-devenv shell -- gradle installDebug          # requires adb reachable to a paired device
-devenv shell -- treefmt                      # ktfmt/nixfmt/yamlfmt/taplo/mdformat/xmllint
-```
-
-`installRelease`/`assembleRelease` need a real signing key (env vars `ANDROID_KEYSTORE_FILE`,
-`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEYSTORE_ALIAS` — see `app/build.gradle.kts`'s
-`signingConfigs`); without them the release build type silently falls back to the committed debug
-keystore (fine for local `adb install`, not for real distribution). The actual distribution key
-lives in a separate KeePass vault, not in this repo or on disk anywhere by default.
-
-Before running anything against real hardware: pair the earbuds with the target phone/PC through
-the system Bluetooth as usual first — this app and `tools/xm5-probe` both only open an RFCOMM
-socket to an already-bonded device, neither scans nor pairs. The earbuds' `SPP` control channel
-accepts one client at a time: a phone actively connected via Sound Connect (or this app) will
-block a PC-side tool (or vice versa) from reaching it — disconnect one side before using the
-other.
-
-## Architecture
+## Architecture & Data Flow
 
 ```
 red.piper.wfanc/
-├── WfancApp                          application-scoped EarbudsRepository singleton
+├── WfancApp                          application-scoped EarbudsRepository singleton (by lazy)
 ├── bluetooth/
-│   ├── Framing.kt                     byte-stuffed frame encode/decode + checksum
-│   ├── Command.kt / Payload.kt        protocol opcodes/payload layouts
+│   ├── Framing.kt                     byte-stuffed frame encode/decode (FrameDecoder) + checksum
+│   ├── Command.kt                     outbound Command sealed interface + opcodes; buildCommand()
+│   ├── Payload.kt                     inbound Payload sealed interface; parsePayload() dispatch
 │   ├── AncMode.kt / BatteryType.kt    ANC + battery wire enums
-│   ├── TapGesture.kt                  the 8 touch-sensor gesture wire names (keyLTap, ...)
+│   ├── TapGesture.kt                  8 touch-sensor gesture wire names (keyLTap, keyRHold, ...)
 │   ├── AssignablePreset.kt            touch-sensor preset wire enum (32 values, only 3 in Sony's UI)
-│   ├── EarbudsConnection.kt           owns one BluetoothSocket; send-and-await-ack, auto-ack inbound frames
+│   ├── BluetoothPermissions.kt        Context.hasBluetoothConnectPermission() extension
+│   ├── EarbudsConnection.kt           owns one BluetoothSocket; send-and-await-ack, auto-ack inbound
 │   └── EarbudsRepository.kt           lease-counted connection lifecycle; StateFlow<ConnectionState/AncMode/Battery/presets>, tapEvents SharedFlow
 ├── tile/NoiseCancellingTileService.kt Quick Settings tile
 ├── tapaction/
 │   ├── TapActionStore.kt              SharedPreferences: gesture -> package name, service on/off
-│   └── TapActionService.kt            foreground service (connectedDevice type); permanent EarbudsRepository lease, launches the configured app per gesture
+│   └── TapActionService.kt            foreground service (connectedDevice type); permanent lease
 └── ui/
-    ├── MainActivity.kt                permission + manual controls + battery + nav buttons
-    ├── TapActionsActivity.kt          per-gesture app picker + per-side Silence/Playback/ANC segmented control
+    ├── MainActivity.kt                permission + manual controls + battery + "add tile" button
+    ├── TapActionsActivity.kt          per-gesture app picker + per-side local-reaction mode row
     ├── BatteryInfoActivity.kt         tile long-press fallback (ACTION_QS_TILE_PREFERENCES)
+    ├── BatteryRow.kt                  shared label/percent row composable (Main + BatteryInfo)
     └── theme/Theme.kt                 Compose Material3 theme
 ```
 
-`EarbudsRepository` is the one connection owner; everything else acquires/releases a lease
-(`acquire()`/`release()`) rather than touching `EarbudsConnection` directly. `TapActionService`
-holds a *permanent* lease for as long as it's running — that's what lets tap actions fire with no
-activity/tile visible, unlike every other lease holder (which releases on `onStop()`/panel-close
-and lets the socket idle-timeout after `IDLE_DISCONNECT_DELAY_MS`).
+**Connection lifecycle.** `EarbudsRepository` is the *one* connection owner; every other class
+acquires/releases a lease (`acquire()`/`release()`, or `acquireAndRefresh(callerScope)` which also
+kicks a `runCatching { refreshAll() }`) rather than touching `EarbudsConnection` directly. The
+socket opens lazily on first command and closes `IDLE_DISCONNECT_DELAY_MS` (20_000L) after the
+last lease releases (`app/src/main/kotlin/red/piper/wfanc/bluetooth/EarbudsRepository.kt:34,106-120`).
+`TapActionService` holds a **permanent** lease for as long as it's running — the only holder that
+never calls `release()` — which is what lets tap actions fire with no activity/tile visible.
 
-## Wire protocol (table1/system namespace)
+**Failure-cooldown.** `ensureConnected(force: Boolean)` — passive refreshes (`refreshAll`, tile
+`onStartListening`, activity `onStart`) call it with the default `force = false` and back off new
+connection attempts for `CONNECT_FAILURE_COOLDOWN_MS` (15_000L) after any prior failure, tracked
+via `lastConnectFailureAtMs`. An explicit user tap (`NoiseCancellingTileService.onClick()` →
+`setAncMode()`) always passes `force = true` and bypasses the cooldown
+(`EarbudsRepository.kt:33-46,75,132-140`).
 
-Frame: `0x3e HEADER | MessageType(1B) | seq(1B) | len(4B BE) | payload(len B) | checksum(1B) | 0x3c TRAILER`, with `0x3e`/`0x3c`/`0x3d` inside the framed region byte-stuffed as `0x3d, (byte & 0xef)`. `MessageType`: `0x1` Ack, `0xc` Command1 ("table1"), `0xe` Command2 ("table2", mostly
-unexplored — see `tools/xm5-probe`). Reverse-engineered originally from
-[usering-around/sony-wf1000xm5-controller](https://github.com/usering-around/sony-wf1000xm5-controller);
-the touch-sensor pieces below were reverse-engineered directly from a decompiled Sound Connect APK
-plus a live BLE/RFCOMM capture, not from that project (which doesn't cover touch-sensor config).
+**State exposure.** `EarbudsRepository` exposes `connectionState: StateFlow<ConnectionState>`
+(`Disconnected`/`Connecting`/`Connected`/`Failed(reason)`), `ancMode: StateFlow<AncMode?>`,
+`battery: StateFlow<EarbudsBatteryState>`, `leftPreset`/`rightPreset: StateFlow<AssignablePreset?>`,
+and `tapEvents: SharedFlow<TapGesture>`. UI collects with
+`collectAsStateWithLifecycle()`/`combine(...)`; no ViewModel layer, no DI framework — the single
+`EarbudsRepository` instance is looked up as `(application as WfancApp).earbudsRepository` from
+every consumer (`WfancApp.kt:6-8`, used identically in `MainActivity`, `TapActionsActivity`,
+`BatteryInfoActivity`, `NoiseCancellingTileService`, `TapActionService`).
+
+**Wire protocol (table1/table2).** Frame: `0x3e HEADER | MessageType(1B) | seq(1B) | len(4B BE) | payload(len B) | checksum(1B) | 0x3c TRAILER`; `0x3e`/`0x3c`/`0x3d` inside the framed region are
+byte-stuffed as `0x3d, (byte & 0xef)` (`Framing.kt:6-24`). `MessageType`: Ack=`0x1`,
+Command1/"table1"=`0xc`, Command2/"table2"=`0xe` (mostly unexplored — see `tools/xm5-probe`).
+Protocol is strictly ping-pong per direction (`EarbudsConnection.send` under `sendMutex`); inbound
+frames are auto-acked independent of any outbound command in flight.
 
 Two payload families matter for tap actions, both under `MessageType.COMMAND1`:
 
-- **`0xc9` — unsolicited tap telemetry.** ASCII event names (`"keyLTap"`, `"keyRDoubleTap"`,
-  `"keyLHold"`, plus resulting `"opPlay"`/`"opNext"`/... and unrelated `"rUnitWear"`/
-  `"rUnitRemove"` in-ear-detection events) pushed by the earbuds on every physical gesture,
-  **unconditionally** — regardless of what, if anything, is locally assigned to that gesture. This
-  is the reliable hook `TapActionService` listens on; see `Payload.parseTapTelemetry` for why two
-  length-prefix byte offsets have to be tried (both shapes were observed live for the same
-  dataType).
-- **`0xf6`/`0xf7`/`0xf8` (param id `0x03`) — GET/RET/SET of touch-sensor presets.** This is **one
-  combined record for both earbuds**, content `[0x02, leftPresetByte, rightPresetByte]` — *not*
-  one param per side. Proved live: changing only the third content byte flipped the right
-  earbud's tap behavior independently of the left. An exhaustive sweep of every responsive param
-  id in `COMMAND1`'s `0x00..0x70` and `COMMAND2`'s `0x00..0x10` found no second, per-side record.
-  `EarbudsRepository.setAssignablePreset(side, preset)` therefore does a race-free
-  read-modify-write (`onSubscription`-gated GET, then a combined SET) so setting one side can't
-  clobber the other — **never** hand-construct a raw `SetAssignablePresets` without reading
-  current state first for the untouched side.
+- **`0xc9` — unsolicited tap telemetry**, pushed unconditionally on every physical gesture
+  regardless of local assignment: ASCII event names `"keyLTap"`, `"keyRDoubleTap"`, `"keyLHold"`,
+  etc., plus resulting `"opPlay"`/`"opNext"` and unrelated `"rUnitWear"`/`"rUnitRemove"` in-ear
+  events. `Payload.parseTapTelemetry` (`Payload.kt:88-110`) tries two length-prefix byte offsets
+  since both shapes were observed live for the same dataType — matches the standalone probe's
+  `describe_c9` in `tools/xm5-probe/src/main.rs`.
+- **`0xf6`/`0xf7`/`0xf8` (param id `0x03`, `ASSIGNABLE_SETTINGS_PARAM_ID`)** — GET/RET/SET of
+  touch-sensor presets. **One combined record for both earbuds**, content
+  `[0x02, leftPresetByte, rightPresetByte]` (`Command.kt:10-21`). Proved live: changing only the
+  third content byte flips the right earbud's behavior independently of the left; an exhaustive
+  sweep of every responsive param id in Command1's `0x00..0x70` and Command2's `0x00..0x10` found
+  no second, per-side record. **Never hand-construct a raw `SetAssignablePresets` without reading
+  current state first for the untouched side** — `EarbudsRepository.setAssignablePreset(side, preset)` does a race-free read-modify-write (`onSubscription`-gated GET, then combined SET).
 
-Only ~3 of `AssignablePreset`'s 32 wire values are ever offered by Sound Connect's own UI
-(`AMBIENT_SOUND_CONTROL_QUICK_ACCESS`, `PLAYBACK_CONTROL`, `NO_FUNCTION` via "Not Assigned"); the
-rest (voice assistants, Teams, `CUSTOM1`/`CUSTOM2`) exist in the protocol/firmware but are
-UI-filtered. `NO_FUNCTION` silences a side's local reactions while gesture *detection* (the
-`0xc9` telemetry) keeps firing exactly as before — that's the mechanism this app uses to hand a
-side over to fully custom actions without losing the ability to still detect the gesture.
+Only 3 of `AssignablePreset`'s 32 wire values (`AssignablePreset.kt:21-49`) are ever offered by
+Sound Connect's own UI: `AMBIENT_SOUND_CONTROL_QUICK_ACCESS`, `PLAYBACK_CONTROL`, `NO_FUNCTION`
+("Not Assigned") — mirrored in `TapActionsActivity.LOCAL_REACTION_MODES`
+(`TapActionsActivity.kt:291-296`). `NO_FUNCTION` silences a side's local reactions while `0xc9`
+gesture detection keeps firing exactly as before — the mechanism this app uses to hand a side over
+to fully custom actions without losing gesture detection.
 
-## `tools/xm5-probe`
+## Key Directories
 
-Standalone Rust CLI (own `devenv.nix`, `bluer` + `tokio`), not part of the Gradle build. Reads
-frames the same way `Framing.kt`/`Command.kt`/`Payload.kt` do (kept independently, not shared code
-— this is a throwaway-turned-kept dev tool, not a library dependency of the app) and exposes env
-vars for one-shot GET/SET sweeps (`GET_PARAM=0e:05,03` — `[messageType:]paramId`, comma-separated)
-plus a live tap-telemetry listener. Reach for this before guessing at undiscovered protocol
-surface (e.g. the rest of `COMMAND2`/table2, or how Quick Access's own app-selection works) —
-sweep param ids for a GET/RET pair, confirm the record shape with a real device round-trip, only
-then port the finding into the Kotlin codec.
+- `app/src/main/kotlin/red/piper/wfanc/` — all production Kotlin, structure above.
+- `app/src/main/res/` — `values/` + `values-night/` (manual theme parents, no AppCompat DayNight),
+  `drawable/` (3 tile-state icons: `ic_tile_off.xml`, `ic_tile_noise_cancelling.xml`,
+  `ic_tile_ambient_sound.xml`), `mipmap-anydpi-v26/` (adaptive icon only — no legacy raster
+  mipmaps, consistent with minSdk 31). No `res/xml/` — the tile is registered purely via the
+  manifest `<service>` entry, no supplementary tile-preferences resource.
+- `app/src/test/kotlin/red/piper/wfanc/bluetooth/` — JVM unit tests: `FramingTest.kt`,
+  `CommandTest.kt`, `PayloadTest.kt`, `AncModeTest.kt`. No test coverage exists outside
+  `bluetooth/` (no UI/Compose tests, no instrumented tests — this app has no emulator to run them
+  against anyway).
+- `tools/xm5-probe/` — standalone Rust CLI (own `devenv.nix`, `Cargo.toml`; `bluer` + `tokio`), not
+  part of the Gradle build. Reimplements framing independently (not shared code with the Kotlin
+  codec) as a throwaway-turned-kept protocol-sweeping dev tool.
+- Root: `build.gradle.kts`/`settings.gradle.kts` (empty top-level, all config in `app/`),
+  `gradle/libs.versions.toml` (version catalog), `.gitlab-ci.yml`, `devenv.nix`/`devenv.yaml`.
+
+## Development Commands
+
+```
+devenv shell -- gradle assembleDebug         # app/build/outputs/apk/debug/app-debug.apk
+devenv shell -- gradle assembleRelease       # app/build/outputs/apk/release/app-release.apk
+devenv shell -- gradle testDebugUnitTest     # JVM unit tests (bluetooth/ codec + enums)
+devenv shell -- gradle lintDebug
+devenv shell -- gradle installDebug          # requires adb reachable to a paired device
+devenv shell -- gradle installRelease
+devenv shell -- treefmt                      # ktfmt/nixfmt/yamlfmt/taplo/mdformat/xmllint
+```
+
+`devenv shell -- treefmt --ci` is what CI's `fmt` stage runs (check-only, no rewrite) — run plain
+`treefmt` (which rewrites) locally before committing formatting-sensitive files.
+
+`installRelease`/`assembleRelease` need real signing env vars (`ANDROID_KEYSTORE_FILE`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEYSTORE_ALIAS`, read in `app/build.gradle.kts`'s
+`signingConfigs`); without them `release` silently falls back to
+`signingConfigs.getByName("debug")` — fine for local `adb install`, not for distribution. The real
+distribution key lives in a separate KeePass vault, never in this repo or on disk by default.
+
+Before running anything against real hardware: pair the earbuds with the target phone/PC through
+system Bluetooth first (this app and `tools/xm5-probe` only open a socket to an already-bonded
+device). The earbuds' SPP channel accepts one client at a time — a phone connected via Sound
+Connect (or this app) blocks a PC-side tool from reaching it, and vice versa; disconnect one side
+before using the other.
+
+## Code Conventions & Common Patterns
+
+- **No DI framework, no ViewModel layer.** Single `EarbudsRepository` instance owned by
+  `WfancApp: Application`, looked up everywhere as `(application as WfancApp).earbudsRepository`.
+  State flows outward via `StateFlow`/`SharedFlow`; Compose screens collect with
+  `collectAsStateWithLifecycle()`, `TileService`/`Service` collect in a
+  `CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)` job started in
+  `onStartListening()`/`onCreate()` and cancelled in `onStopListening()`/`onDestroy()`.
+- **Lease pattern, not raw connect/disconnect.** Any new lease holder must call
+  `repository.acquire()`/`acquireAndRefresh(scope)` on becoming active and `repository.release()`
+  on becoming inactive — never hold `EarbudsConnection` directly or bypass the lease count.
+  Exception: `TapActionService` acquires once in `onCreate()` and never releases, by design.
+  `IDLE_DISCONNECT_DELAY_MS` / `CONNECT_FAILURE_COOLDOWN_MS` constants live in
+  `EarbudsRepository.kt` — change both call sites' comments if you retune either.
+  - **Compact write-then-verify.** `setAncMode`/preset writes update the relevant `StateFlow`
+    optimistically on send, then reconcile from the earbuds' own confirmation frame — don't add a
+    blocking round-trip before updating UI state.
+- **Sealed interfaces for wire types, not enums-with-payload.** `Command` (outbound) and `Payload`
+  (inbound) are `sealed interface` with `data object`/`data class` variants per shape; `AncMode`,
+  `BatteryType`, `TapGesture`, `AssignablePreset` are plain enums with a `byteValue`/`wireName`
+  property and a `companion object fun from*()` lookup — follow this exact shape for any new wire
+  type rather than introducing when/string dispatch elsewhere.
+- **Wire constants are `private const val` at file top**, named `OPCODE_*`/`PAYLOAD_*`, hex as
+  `0xNN` or `0xNN.toByte()` when signed-byte overflow requires it (see `Command.kt:3-8`,
+  `Payload.kt:3-9`). Keep new opcodes in this style, not inline magic numbers.
+- **Doc comments carry reverse-engineering provenance.** Every wire-format class/constant has a
+  KDoc explaining *how* it was verified (decompiled APK register, live capture, exhaustive param
+  sweep) — continue this when adding new wire surface; it's load-bearing context for future
+  protocol work, not incidental commentary.
+- **Error handling:** `ConnectionState.Failed(reason: String)` for connection-layer failures;
+  `runCatching { }.onFailure { Log.w(TAG, ...) }` for best-effort background refreshes that
+  shouldn't crash a caller; `parsePayload`/`parseTapTelemetry`/etc. return nullable (`Payload?`)
+  rather than throwing on unrecognized/malformed input — unknown payloads are silently ignored, not
+  logged as errors (only true frame desync throws `FrameSyncException`).
+- **SharedPreferences, not a heavier storage layer**, for the small tap-action config
+  (`TapActionStore`: one bool flag + up to 8 package-name strings) — don't introduce Room/DataStore
+  for data this size without a concrete reason.
+- **Package-name-keyed app launching** avoids the `QUERY_ALL_PACKAGES` permission via a narrow
+  `<queries>` manifest declaration (`MAIN`/`LAUNCHER` intent) — preserve this pattern for any
+  future "list installed apps" feature.
+
+## Important Files
+
+- `app/src/main/AndroidManifest.xml` — permissions (`BLUETOOTH_CONNECT`, `FOREGROUND_SERVICE`,
+  `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `POST_NOTIFICATIONS`), the `<queries>` package-visibility
+  declaration, and every activity/service with its exported/intent-filter/foregroundServiceType.
+- `app/src/main/kotlin/red/piper/wfanc/bluetooth/EarbudsRepository.kt` — connection lifecycle,
+  lease counting, all public `StateFlow`/`SharedFlow` surfaces; read before touching anything
+  Bluetooth-related.
+- `app/src/main/kotlin/red/piper/wfanc/bluetooth/{Command,Payload}.kt` — the wire contract; any
+  new opcode/payload shape goes here plus a matching test.
+- `app/build.gradle.kts` — `compileSdk`/`minSdk`/`targetSdk` (37/31/37), signing configs,
+  `isMinifyEnabled` release config.
+- `gradle/libs.versions.toml` — version catalog (AGP 9.2.0, Kotlin 2.3.20, Compose BOM
+  2026.01.00, coroutines 1.11.0, JUnit 4.13.2).
+- `devenv.nix` — provisions the Android SDK/JDK/Gradle; do not add `languages.kotlin.enable` (see
+  Runtime/Tooling below).
+- `tools/xm5-probe/src/main.rs` — one-shot protocol-sweep + live tap-telemetry listener CLI; reach
+  for this before guessing at undiscovered protocol surface (e.g. the rest of `COMMAND2`/table2).
+  Env vars: `GET_PARAM=[messageType:]paramId[,...]` (hex, messageType defaults to `0xc`, e.g.
+  `GET_PARAM=0e:05,03`), `SET_PRESET=paramId:byte,byte,...` (all hex, e.g.
+  `SET_PRESET=03:02,20,35`). `EARBUDS_ADDR` is a hardcoded const in this file, not configurable —
+  update it in source for a different device.
+- `.gitlab-ci.yml` — stages `check` (fmt) → `build` (test+lint+assembleDebug) → `release`
+  (assembleRelease, only on `v[0-9]+.[0-9]+.[0-9]+` protected tags, real signing from CI vars) →
+  `publish` (GitLab Release with APK asset).
+
+## Runtime/Tooling Preferences
+
+- **devenv + direnv** (`direnv allow`), Nix-provisioned: Android SDK platform 37 / build-tools
+  37.0.0, JDK 21 (`pkgs.jdk21`), Gradle 9.5.1 via **`pkgs.gradle_9` explicitly** — do **not** add
+  `languages.kotlin.enable`, it pulls in nixpkgs' default `gradle` alias (currently 8.x) which
+  shadows `gradle_9` on PATH and breaks AGP 9.2's minimum-Gradle-version check (`devenv.nix:20-27`
+  has the full rationale in-line). `pkgs.kotlin` + `pkgs.kotlin-language-server` are listed
+  explicitly for the same reason.
+- `android.emulator.enable`/`systemImages.enable`/`ndk.enable`/`googleTVAddOns.enable` are all
+  `false` in `devenv.nix` — this app never needs them; don't re-enable without a concrete reason.
+- No committed Gradle wrapper — Gradle comes from the devenv shell, always invoke via
+  `devenv shell -- gradle ...`, never a bare `gradle`/`./gradlew`.
+- `treefmt` is the formatter for every text format in this repo (ktfmt for Kotlin, nixfmt,
+  yamlfmt, taplo for `libs.versions.toml`, mdformat, xmllint) — no separate per-language formatter
+  invocation.
+- AGP 9.2.0 has **built-in Kotlin support**; the standalone `org.jetbrains.kotlin.android` Gradle
+  plugin is not applied anywhere and should not be re-added.
+
+## Testing & QA
+
+- **JUnit4** (`org.junit.Test`/`Assert`), backtick-named test methods, e.g. `` `parses tap telemetry key records as TapTriggered, both length-prefix shapes` ``,
+  `` `parses the combined left right assignable-presets record` ``,
+  `` `returns null for a preset record with an unknown param id or too few bytes` `` — see
+  `PayloadTest.kt`, `CommandTest.kt`, `FramingTest.kt`, `AncModeTest.kt`. Assertions check exact
+  byte-array/enum round-trips (`assertEquals(Payload.InitReply, parsePayload(...))`), including
+  explicit null-on-malformed-input cases — add coverage here for any new `Command`/`Payload` wire
+  shape, not just a smoke build.
+- **No tests exist outside `app/src/test/kotlin/red/piper/wfanc/bluetooth/`** — no Compose UI
+  tests, no instrumented/androidTest tree, no `detekt`/`ktlint` config (only Android Lint via
+  `gradle lintDebug` plus `treefmt`'s `ktfmt`). This is a real, confirmed gap, not an oversight to
+  silently work around — if a UI regression needs a regression test, there is no existing harness
+  to extend.
+- Run `devenv shell -- gradle testDebugUnitTest` for unit tests, `lintDebug` for Android Lint;
+  both run in CI's `build` stage alongside `assembleDebug`.
+- Real device verification is manual only: `adb install`/`aapt2 dump badging` /
+  `dumpsys package` were the tools used to confirm builds on a real Pixel device during
+  development (see `README.md`'s "Verification" section) — there is no automated on-device or
+  emulator test path for this app (Bluetooth Classic RFCOMM can't be emulated).
 
 ## Conventions
 
-- Conventional Commits with scopes matching the package touched (`feat(tap-action): ...`,
-  `fix(bluetooth): ...`, `ci: ...`, `chore(tools): ...`); see `git log` for the established style.
-- Unit tests live under `app/src/test/kotlin/red/piper/wfanc/bluetooth/`, JUnit4, backtick-named
-  (`` `parses tap telemetry key records as TapTriggered` ``), asserting exact byte arrays for
-  codec round-trips — add coverage here for any new `Command`/`Payload` wire shape, not just a
-  smoke build.
-- `devenv shell -- treefmt --ci` is what CI's `fmt` stage runs; run it (not `--ci` locally, that
-  variant only checks) before committing formatting-sensitive files.
-
-## Release
-
-Tags matching `v[0-9]+.[0-9]+.[0-9]+` (protected, maintainer-only) trigger `.gitlab-ci.yml`'s
-`release`/`publish_release` stages: a real signed `assembleRelease` build (keystore from CI
-variables, never committed) published as a GitLab Release with the APK attached. Bump
-`versionCode`/`versionName` in `app/build.gradle.kts` before tagging — CI builds whatever's
-checked out at the tag, it doesn't derive the version from the tag name.
+- Conventional Commits scoped to the package touched: `feat(tap-action): ...`,
+  `fix(bluetooth): ...`, `ci: ...`, `chore(tools): ...`, `chore(release): ...` (version-bump
+  commits are their own commit, separate from the feature commit that motivated them — see
+  `git log`).
+- Bump `versionCode`/`versionName` in `app/build.gradle.kts` **before** tagging a release —
+  `v[0-9]+.[0-9]+.[0-9]+` tags trigger the CI `release`/`publish_release` stages, which build and
+  publish whatever's checked out at the tag; the version is not derived from the tag name.
