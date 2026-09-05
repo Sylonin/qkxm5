@@ -4,6 +4,21 @@ private const val OPCODE_ANC_SET: Byte = 0x68
 private const val OPCODE_ANC_STATUS_GET: Byte = 0x66
 private const val SUPPORTS_AMBIENT_SOUND_CONTROL_2: Byte = 0x17
 private const val OPCODE_GET_BATTERY_STATUS: Byte = 0x22
+private const val OPCODE_ASSIGNABLE_SETTINGS_GET: Byte = 0xf6.toByte()
+private const val OPCODE_ASSIGNABLE_SETTINGS_SET: Byte = 0xf8.toByte()
+
+/**
+ * The "table1 system" param id holding touch-sensor presets for *both* earbuds at once: a single
+ * combined record, content `[0x02, leftPresetByte, rightPresetByte]` -- not one param per side.
+ * Confirmed live: with left already on `PLAYBACK_CONTROL`, changing only the third content byte
+ * (leaving the rest untouched) flipped the *right* earbud's tap behavior from Play/Pause to Ambient
+ * Sound Control, independent of the left earbud. (An earlier hypothesis -- that this was a per-side
+ * param with the third byte a fixed side-selector, and that the right side lived under a separate,
+ * unlocated param id -- was live-tested and disproven: an exhaustive sweep of every responsive
+ * param id in both `MessageType.COMMAND1`'s `0x00..0x70` and `COMMAND2`'s `0x00..0x10` found no
+ * second matching record.)
+ */
+internal const val ASSIGNABLE_SETTINGS_PARAM_ID: Byte = 0x03
 
 /**
  * A command the phone can send to the earbuds over the Sony V2 protocol. Opcodes and wire layouts
@@ -62,6 +77,34 @@ sealed interface Command {
     override val messageType = MessageType.COMMAND1
 
     override fun payload() = byteArrayOf(OPCODE_GET_BATTERY_STATUS, batteryType.byte)
+  }
+
+  /** Reads back the touch-sensor presets currently bound to both earbuds (one combined record). */
+  data object GetAssignablePresets : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() =
+        byteArrayOf(OPCODE_ASSIGNABLE_SETTINGS_GET, ASSIGNABLE_SETTINGS_PARAM_ID)
+  }
+
+  /**
+   * Binds [left]/[right] to every touch-sensor gesture on that earbud at once, in one combined
+   * write -- both must be sent together since they share a single record; the leading `0x02` flag
+   * byte is a constant field observed in every live capture of this record, not currently
+   * understood beyond "the app always sends this exact shape".
+   */
+  data class SetAssignablePresets(val left: AssignablePreset, val right: AssignablePreset) :
+      Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() =
+        byteArrayOf(
+            OPCODE_ASSIGNABLE_SETTINGS_SET,
+            ASSIGNABLE_SETTINGS_PARAM_ID,
+            0x02,
+            left.byteValue,
+            right.byteValue,
+        )
   }
 }
 

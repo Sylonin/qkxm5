@@ -25,4 +25,20 @@
   <string name="grant_permission_button">Grant permission</string>
   <string name="add_tile_button">Add Quick Settings tile</string>
   <string name="long_press_hint">Battery levels show directly on the tile. Long-press support for more detail is best-effort and varies by device.</string>
+  <string name="tap_actions_button">Custom tap actions</string>
+  <string name="tap_action_title">Custom tap actions</string>
+  <string name="tap_action_enable_title">Custom tap actions</string>
+  <string name="tap_action_enable_subtitle">Runs in the background and launches your chosen app whenever a mapped gesture below is detected.</string>
+  <string name="tap_action_not_set">Tap to choose</string>
+  <string name="tap_action_pick_app_title">Choose an app</string>
+  <string name="tap_action_clear">Not assigned</string>
+  <string name="tap_action_side_left">Left</string>
+  <string name="tap_action_side_right">Right</string>
+  <string name="tap_action_silence_title">%1$s earbud behavior</string>
+  <string name="tap_action_mode_silence">Silence</string>
+  <string name="tap_action_mode_playback">Playback</string>
+  <string name="tap_action_mode_anc">ANC</string>
+  <string name="tap_action_notification_channel">Custom tap actions</string>
+  <string name="tap_action_notification_title">Listening for earbud taps</string>
+  <string name="tap_action_notification_text">Custom tap actions are active</string>
 </resources>

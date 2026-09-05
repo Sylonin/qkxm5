@@ -86,4 +86,29 @@ class CommandTest {
     )
     assertArrayEquals(byteArrayOf(0x22, 0xa), Command.GetBatteryStatus(BatteryType.CASE).payload())
   }
+
+  @Test
+  fun `GetAssignablePresets payload carries only the opcode and the combined param id`() {
+    assertArrayEquals(byteArrayOf(0xf6.toByte(), 0x03), Command.GetAssignablePresets.payload())
+  }
+
+  @Test
+  fun `SetAssignablePresets payload writes both sides into one combined record`() {
+    assertArrayEquals(
+        byteArrayOf(0xf8.toByte(), 0x03, 0x02, 0x35, 0x20),
+        Command.SetAssignablePresets(
+                left = AssignablePreset.AMBIENT_SOUND_CONTROL_QUICK_ACCESS,
+                right = AssignablePreset.PLAYBACK_CONTROL,
+            )
+            .payload(),
+    )
+    assertArrayEquals(
+        byteArrayOf(0xf8.toByte(), 0x03, 0x02, 0xff.toByte(), 0xff.toByte()),
+        Command.SetAssignablePresets(
+                left = AssignablePreset.NO_FUNCTION,
+                right = AssignablePreset.NO_FUNCTION,
+            )
+            .payload(),
+    )
+  }
 }

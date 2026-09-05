@@ -4,6 +4,19 @@
          so BLUETOOTH_SCAN / location permissions are not required. -->
   <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
   <uses-feature android:name="android.hardware.bluetooth" android:required="true"/>
+  <!-- TapActionService: keeps the Bluetooth control channel open in the background so custom
+         tap actions fire even with no activity/tile visible. -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <!-- Package-visibility: lets TapActionsActivity list every launchable app to bind to a
+         gesture, without the sensitive, Play-Store-restricted QUERY_ALL_PACKAGES permission. -->
+  <queries>
+    <intent>
+      <action android:name="android.intent.action.MAIN"/>
+      <category android:name="android.intent.category.LAUNCHER"/>
+    </intent>
+  </queries>
   <application android:name=".WfancApp" android:allowBackup="true" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:label="@string/app_name" android:theme="@style/Theme.Wfanc" android:supportsRtl="true">
     <activity android:name=".ui.MainActivity" android:exported="true" android:theme="@style/Theme.Wfanc">
       <intent-filter>
@@ -21,6 +34,10 @@
         <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES"/>
       </intent-filter>
     </activity>
+    <!-- Lets the user bind any installed app to any of the eight touch-sensor gestures; see
+             red.piper.wfanc.tapaction.TapActionService for what acts on that binding. -->
+    <activity android:name=".ui.TapActionsActivity" android:exported="false" android:theme="@style/Theme.Wfanc"/>
+    <service android:name=".tapaction.TapActionService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
     <service android:name=".tile.NoiseCancellingTileService" android:exported="true" android:icon="@drawable/ic_tile_off" android:label="@string/tile_name" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
       <intent-filter>
         <action android:name="android.service.quicksettings.action.QS_TILE"/>

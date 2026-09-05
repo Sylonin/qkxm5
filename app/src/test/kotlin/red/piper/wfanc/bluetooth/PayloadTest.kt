@@ -84,4 +84,65 @@ class PayloadTest {
     assertEquals(BatteryType.CASE, BatteryType.fromResponseByte(0xa))
     assertNull(BatteryType.fromResponseByte(0x5))
   }
+
+  @Test
+  fun `parses tap telemetry key records as TapTriggered, both length-prefix shapes`() {
+    // "keyLTap": length byte immediately follows the 0x01 record-type byte
+    val tap =
+        parsePayload(
+            MessageType.COMMAND1,
+            byteArrayOf(0xc9.toByte(), 0x01, 0x07) +
+                "keyLTap".toByteArray(Charsets.US_ASCII) +
+                byteArrayOf(0, 0),
+        )
+            as Payload.TapTriggered
+    assertEquals(TapGesture.LEFT_TAP, tap.gesture)
+
+    // "keyRDoubleTap"
+    val doubleTap =
+        parsePayload(
+            MessageType.COMMAND1,
+            byteArrayOf(0xc9.toByte(), 0x01, 0x0d) +
+                "keyRDoubleTap".toByteArray(Charsets.US_ASCII) +
+                byteArrayOf(0, 0),
+        )
+            as Payload.TapTriggered
+    assertEquals(TapGesture.RIGHT_DOUBLE_TAP, doubleTap.gesture)
+  }
+
+  @Test
+  fun `ignores op records and unrelated telemetry, only key records yield TapTriggered`() {
+    // "opPlay": length byte is one further in (00 06) than the key* shape (07)
+    assertNull(
+        parsePayload(
+            MessageType.COMMAND1,
+            byteArrayOf(0xc9.toByte(), 0x01, 0x00, 0x06) +
+                "opPlay".toByteArray(Charsets.US_ASCII) +
+                byteArrayOf(0),
+        )
+    )
+    assertNull(
+        parsePayload(
+            MessageType.COMMAND1,
+            byteArrayOf(0xc9.toByte(), 0x01, 0x0a) + "rUnitWear".toByteArray(Charsets.US_ASCII),
+        )
+    )
+  }
+
+  @Test
+  fun `parses the combined left right assignable-presets record`() {
+    val status =
+        parsePayload(MessageType.COMMAND1, byteArrayOf(0xf7.toByte(), 0x03, 0x02, 0x35, 0x20))
+            as Payload.AssignablePresetsStatus
+    assertEquals(AssignablePreset.AMBIENT_SOUND_CONTROL_QUICK_ACCESS, status.left)
+    assertEquals(AssignablePreset.PLAYBACK_CONTROL, status.right)
+  }
+
+  @Test
+  fun `returns null for a preset record with an unknown param id or too few bytes`() {
+    assertNull(
+        parsePayload(MessageType.COMMAND1, byteArrayOf(0xf7.toByte(), 0x04, 0x02, 0x35, 0x20))
+    )
+    assertNull(parsePayload(MessageType.COMMAND1, byteArrayOf(0xf7.toByte(), 0x03, 0x02, 0x35)))
+  }
 }

@@ -11,9 +11,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -76,6 +82,16 @@ class EarbudsRepository(private val appContext: Context) {
 
   private val _battery = MutableStateFlow(EarbudsBatteryState())
   val battery: StateFlow<EarbudsBatteryState> = _battery.asStateFlow()
+
+  private val _tapEvents = MutableSharedFlow<TapGesture>(extraBufferCapacity = 16)
+  /** Physical touch-sensor gestures as they're detected; see [Payload.TapTriggered]. */
+  val tapEvents: SharedFlow<TapGesture> = _tapEvents.asSharedFlow()
+
+  private val _leftPreset = MutableStateFlow<AssignablePreset?>(null)
+  val leftPreset: StateFlow<AssignablePreset?> = _leftPreset.asStateFlow()
+
+  private val _rightPreset = MutableStateFlow<AssignablePreset?>(null)
+  val rightPreset: StateFlow<AssignablePreset?> = _rightPreset.asStateFlow()
 
   /** Registers interest in a live connection, cancelling any pending idle disconnect. */
   fun acquire() {
@@ -149,6 +165,48 @@ class EarbudsRepository(private val appContext: Context) {
         conn.send(Command.GetAncStatus)
         conn.send(Command.GetBatteryStatus(BatteryType.HEADPHONES))
         conn.send(Command.GetBatteryStatus(BatteryType.CASE))
+      }
+
+  /**
+   * Reads the combined left/right preset record, sending [Command.GetAssignablePresets] and waiting
+   * for the matching [Payload.AssignablePresetsStatus] on [EarbudsConnection.payloads].
+   * [onSubscription] sends the request only once a collector is attached, so the response can't
+   * arrive and be dropped before we start listening for it.
+   */
+  private suspend fun awaitAssignablePresetsStatus(
+      conn: EarbudsConnection
+  ): Payload.AssignablePresetsStatus =
+      withTimeout(HANDSHAKE_TIMEOUT_MS) {
+        conn.payloads
+            .onSubscription { conn.send(Command.GetAssignablePresets) }
+            .filterIsInstance<Payload.AssignablePresetsStatus>()
+            .first()
+      }
+
+  /**
+   * Binds [preset] to every touch-sensor gesture on [side] at once. Both sides share a single wire
+   * record ([Command.SetAssignablePresets] always writes both), so this first reads the combined
+   * state to preserve the other side's current preset, then writes back with just [side] changed.
+   * Used both to display the current presets in the UI and, via [AssignablePreset.NO_FUNCTION], to
+   * silence a side's local reactions so [tapEvents] becomes the only thing that happens.
+   */
+  suspend fun setAssignablePreset(side: EarbudSide, preset: AssignablePreset) =
+      withContext(Dispatchers.IO) {
+        val conn = ensureConnected(force = true)
+        val current = awaitAssignablePresetsStatus(conn)
+        val left = if (side == EarbudSide.LEFT) preset else current.left ?: preset
+        val right = if (side == EarbudSide.RIGHT) preset else current.right ?: preset
+        conn.send(Command.SetAssignablePresets(left, right))
+        _leftPreset.value = left
+        _rightPreset.value = right
+      }
+
+  suspend fun refreshAssignablePresets() =
+      withContext(Dispatchers.IO) {
+        val conn = ensureConnected()
+        val status = awaitAssignablePresetsStatus(conn)
+        _leftPreset.value = status.left
+        _rightPreset.value = status.right
       }
 
   @Suppress("MissingPermission") // gated on hasBluetoothConnectPermission() below
@@ -242,6 +300,11 @@ class EarbudsRepository(private val appContext: Context) {
       when (payload) {
         is Payload.AncStatus -> _ancMode.value = payload.mode
         is Payload.BatteryLevel -> updateBattery(payload.info)
+        is Payload.TapTriggered -> _tapEvents.emit(payload.gesture)
+        is Payload.AssignablePresetsStatus -> {
+          _leftPreset.value = payload.left
+          _rightPreset.value = payload.right
+        }
         Payload.InitReply -> Unit
       }
     }

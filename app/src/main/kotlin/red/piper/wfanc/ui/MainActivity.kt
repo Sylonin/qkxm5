@@ -3,6 +3,7 @@ package red.piper.wfanc.ui
 import android.Manifest
 import android.app.StatusBarManager
 import android.content.ComponentName
+import android.content.Intent
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
@@ -133,6 +134,12 @@ private fun MainScreen(repository: EarbudsRepository) {
         ) {
           Text(stringResource(R.string.add_tile_button))
         }
+      }
+
+      OutlinedButton(
+          onClick = { context.startActivity(Intent(context, TapActionsActivity::class.java)) }
+      ) {
+        Text(stringResource(R.string.tap_actions_button))
       }
 
       Text(stringResource(R.string.long_press_hint), style = MaterialTheme.typography.bodySmall)
