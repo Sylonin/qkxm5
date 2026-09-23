@@ -10,6 +10,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -20,18 +21,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LargeFlexibleTopAppBar
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +47,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -47,6 +55,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import red.piper.wfanc.DebugLog
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
 import red.piper.wfanc.bluetooth.AncMode
@@ -54,6 +63,8 @@ import red.piper.wfanc.bluetooth.ConnectionState
 import red.piper.wfanc.bluetooth.EarbudsBatteryState
 import red.piper.wfanc.bluetooth.EarbudsRepository
 import red.piper.wfanc.bluetooth.hasBluetoothConnectPermission
+import red.piper.wfanc.tapaction.TapActionService
+import red.piper.wfanc.tapaction.TapActionStore
 import red.piper.wfanc.tile.NoiseCancellingTileService
 import red.piper.wfanc.ui.theme.WfancTheme
 
@@ -62,6 +73,7 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
     setContent {
       WfancTheme {
         Surface { MainScreen(repository) }
@@ -72,6 +84,10 @@ class MainActivity : ComponentActivity() {
   override fun onStart() {
     super.onStart()
     repository.acquireAndRefresh(lifecycleScope)
+    // Nothing restarts the service after a reboot or force-stop; a visible activity may.
+    if (TapActionStore(applicationContext).enabled) {
+      ContextCompat.startForegroundService(this, Intent(this, TapActionService::class.java))
+    }
   }
 
   override fun onStop() {
@@ -80,7 +96,7 @@ class MainActivity : ComponentActivity() {
   }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun MainScreen(repository: EarbudsRepository) {
   val context = LocalContext.current
@@ -96,9 +112,22 @@ private fun MainScreen(repository: EarbudsRepository) {
         hasBluetoothPermission = granted
       }
 
-  Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.app_name)) }) }) { padding ->
+  val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+  Scaffold(
+      modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+      topBar = {
+        LargeFlexibleTopAppBar(
+            title = { Text(stringResource(R.string.app_name)) },
+            scrollBehavior = scrollBehavior,
+        )
+      },
+  ) { padding ->
     Column(
-        modifier = Modifier.padding(padding).padding(16.dp).fillMaxSize(),
+        modifier =
+            Modifier.padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp)
+                .fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
       if (!hasBluetoothPermission) {
@@ -136,11 +165,13 @@ private fun MainScreen(repository: EarbudsRepository) {
         }
       }
 
-      OutlinedButton(
+      FilledTonalButton(
           onClick = { context.startActivity(Intent(context, TapActionsActivity::class.java)) }
       ) {
         Text(stringResource(R.string.tap_actions_button))
       }
+
+      DebugLoggingRow()
 
       Text(stringResource(R.string.long_press_hint), style = MaterialTheme.typography.bodySmall)
     }
@@ -157,6 +188,7 @@ private fun PermissionCard(onGrant: () -> Unit) {
   }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ConnectionStatusCard(state: ConnectionState) {
   val (label, color) =
@@ -175,9 +207,11 @@ private fun ConnectionStatusCard(state: ConnectionState) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Box(
-          modifier = Modifier.size(12.dp).background(color = color, shape = CircleShape),
-      ) {}
+      if (state == ConnectionState.Connecting) {
+        LoadingIndicator(Modifier.size(24.dp))
+      } else {
+        Box(Modifier.size(12.dp).background(color = color, shape = CircleShape))
+      }
       Text(label)
     }
   }
@@ -188,36 +222,19 @@ private fun AncModeSelector(current: AncMode?, enabled: Boolean, onSelect: (AncM
   ElevatedCard {
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
       Text(stringResource(R.string.anc_mode_title), style = MaterialTheme.typography.titleMedium)
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        AncModeOption(AncMode.OFF, R.string.anc_off, current, enabled, onSelect)
-        AncModeOption(
-            AncMode.NOISE_CANCELLING,
-            R.string.anc_noise_cancelling,
-            current,
-            enabled,
-            onSelect,
-        )
-        AncModeOption(AncMode.AMBIENT_SOUND, R.string.anc_ambient_sound, current, enabled, onSelect)
-      }
+      ConnectedToggleGroup(
+          options =
+              listOf(
+                  AncMode.OFF to R.string.anc_off,
+                  AncMode.NOISE_CANCELLING to R.string.anc_noise_cancelling,
+                  AncMode.AMBIENT_SOUND to R.string.anc_ambient_sound,
+              ),
+          selected = current,
+          enabled = enabled,
+          onSelect = onSelect,
+      )
     }
   }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AncModeOption(
-    mode: AncMode,
-    labelRes: Int,
-    current: AncMode?,
-    enabled: Boolean,
-    onSelect: (AncMode) -> Unit,
-) {
-  FilterChip(
-      selected = current == mode,
-      enabled = enabled,
-      onClick = { onSelect(mode) },
-      label = { Text(stringResource(labelRes)) },
-  )
 }
 
 @Composable
@@ -236,5 +253,31 @@ private fun BatteryCard(battery: EarbudsBatteryState, onRefresh: () -> Unit) {
       BatteryRow(stringResource(R.string.battery_right), battery.right)
       BatteryRow(stringResource(R.string.battery_case), battery.case)
     }
+  }
+}
+
+@Composable
+private fun DebugLoggingRow() {
+  val context = LocalContext.current
+  var enabled by remember { mutableStateOf(DebugLog.enabled) }
+  Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Column {
+      Text(stringResource(R.string.debug_logging_title))
+      Text(
+          stringResource(R.string.debug_logging_subtitle),
+          style = MaterialTheme.typography.bodySmall,
+      )
+    }
+    Switch(
+        checked = enabled,
+        onCheckedChange = {
+          DebugLog.setEnabled(context, it)
+          enabled = it
+        },
+    )
   }
 }

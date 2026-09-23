@@ -149,6 +149,11 @@ action rather than an ambient one.
   `BatteryInfoActivity` as the only remaining way to force a reconnect. Disconnected/connecting/
   failed states now all map to `STATE_INACTIVE`, so a tap can always retry the connection (` onClick()` already lazily reconnects via `EarbudsRepository.ensureConnected()` and falls back
   to opening the app if that fails).
+- **Customizing an earbud turns off some of its built-in gestures.** The earbuds can only silence
+  a whole side, so the app silences a customized side and performs its remaining default gestures
+  itself. It cannot do this for Quick Attention, Quick Access, or the rapid-tap (4 or more taps)
+  volume change: a silenced side reports nothing for rapid taps, and no other earbud setting keeps
+  them working. The tap-actions screen marks these as off while the side is customized.
 
 ## Verification
 

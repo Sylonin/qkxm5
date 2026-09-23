@@ -6,6 +6,9 @@ private const val SUPPORTS_AMBIENT_SOUND_CONTROL_2: Byte = 0x17
 private const val OPCODE_GET_BATTERY_STATUS: Byte = 0x22
 private const val OPCODE_ASSIGNABLE_SETTINGS_GET: Byte = 0xf6.toByte()
 private const val OPCODE_ASSIGNABLE_SETTINGS_SET: Byte = 0xf8.toByte()
+private const val OPCODE_LOG_SET_STATUS: Byte = 0xc4.toByte()
+private const val LOG_TYPE_TIME_SERIES_OPERATION_LOG: Byte = 0x01
+private const val ENABLE: Byte = 0x00
 
 /**
  * The "table1 system" param id holding touch-sensor presets for *both* earbuds at once: a single
@@ -85,6 +88,21 @@ sealed interface Command {
 
     override fun payload() =
         byteArrayOf(OPCODE_ASSIGNABLE_SETTINGS_GET, ASSIGNABLE_SETTINGS_PARAM_ID)
+  }
+
+  /**
+   * Turns on the earbuds' time-series operation log: the `0xc9` `keyXTap`/`opPlay` stream that
+   * carries [TapGesture] events. The earbuds send none until a client asks, so this must follow
+   * [Init] on every connection. Decompiled from Sound Connect 13.2.1:
+   * `table1.Command.LOG_SET_STATUS` is `0xc4`, and `nf0.g$b` builds `[0xc4,
+   * LogInquiredType.TIME_SERIES_OPERATIONLOG_NOTIFIER (0x01), EnableDisable.ENABLE (0x00)]`. Type
+   * `0x00` (`ACTION_LOG_NOTIFIER`) only uploads JSON usage statistics.
+   */
+  data object EnableTapTelemetry : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() =
+        byteArrayOf(OPCODE_LOG_SET_STATUS, LOG_TYPE_TIME_SERIES_OPERATION_LOG, ENABLE)
   }
 
   /**

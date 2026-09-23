@@ -2,7 +2,8 @@
 
 Android app (Kotlin + Jetpack Compose, package `red.piper.wfanc`) controlling a Sony WF-1000XM5
 over Bluetooth Classic RFCOMM: a Quick Settings tile for noise-control mode, and custom
-per-gesture touch-sensor actions (launch any app on tap/double-tap/triple-tap/hold, per earbud).
+per-gesture touch-sensor actions (media keys, volume, noise-control switch, voice assistant, or
+launch any app on tap/double-tap/triple-tap/hold, per earbud).
 `README.md` is the user-facing feature writeup (tile long-press limitations, battery-usage
 design); this file is the agent-facing map plus the wire protocol.
 
@@ -16,18 +17,22 @@ design); this file is the agent-facing map plus the wire protocol.
      mode + both-earbud battery levels always shown on the tile label/subtitle (no gesture
      required, since `TileService` has no long-press callback — see "Quick Settings tile
      long-press" in `README.md`).
-  1. **Custom touch-sensor tap actions** — binds any installed app to any of the 8 physical
-     touch-sensor gestures via a background foreground service, independent of any tile/activity
-     being visible.
+  1. **Custom touch-sensor tap actions** — binds a `TapAction` (media/volume/noise-control/
+     voice-assistant/launch-app) to any of the 8 physical touch-sensor gestures via a background
+     foreground service, independent of any tile/activity being visible. Unset gestures default to
+     what the side's "earbud default" preset would do.
 - No native theme DayNight mechanism is used (that's an AppCompat/Material-library concept, not
   available at minSdk 31 native theme level) — day/night is `res/values/themes.xml` +
-  `res/values-night/themes.xml` overriding `android:Theme.DeviceDefault.*` parents directly.
+  `res/values-night/themes.xml` overriding `android:Theme.DeviceDefault.*` parents directly. Compose
+  content uses Material You: `WfancTheme` is `MaterialExpressiveTheme` over
+  `dynamic{Light,Dark}ColorScheme` (always available at minSdk 31, so no static palette).
 
 ## Architecture & Data Flow
 
 ```
 red.piper.wfanc/
-├── WfancApp                          application-scoped EarbudsRepository singleton (by lazy)
+├── WfancApp                          application-scoped EarbudsRepository singleton (by lazy); DebugLog.init()
+├── DebugLog.kt                        toggleable verbose Bluetooth-frame/gesture logging (off by default)
 ├── bluetooth/
 │   ├── Framing.kt                     byte-stuffed frame encode/decode (FrameDecoder) + checksum
 │   ├── Command.kt                     outbound Command sealed interface + opcodes; buildCommand()
@@ -40,14 +45,17 @@ red.piper.wfanc/
 │   └── EarbudsRepository.kt           lease-counted connection lifecycle; StateFlow<ConnectionState/AncMode/Battery/presets>, tapEvents SharedFlow
 ├── tile/NoiseCancellingTileService.kt Quick Settings tile
 ├── tapaction/
-│   ├── TapActionStore.kt              SharedPreferences: gesture -> package name, service on/off
-│   └── TapActionService.kt            foreground service (connectedDevice type); permanent lease
+│   ├── TapAction.kt                   TapAction sealed interface + storage codec; NativeReaction per-preset gesture map
+│   ├── TapActionStore.kt              SharedPreferences: gesture -> TapAction, per-side base preset, service on/off
+│   ├── EarbudPresetSync.kt            syncEarbudPresets(): make the earbuds run store.effectivePreset() on both sides
+│   └── TapActionService.kt            foreground service (connectedDevice type); permanent lease; performs/emulates actions
 └── ui/
     ├── MainActivity.kt                permission + manual controls + battery + "add tile" button
-    ├── TapActionsActivity.kt          per-gesture app picker + per-side local-reaction mode row
+    ├── TapActionsActivity.kt          per-side "earbud default" toggle group + per-gesture action picker sheet
+    ├── ConnectedToggleGroup.kt        M3 Expressive single-choice connected button group (Main + TapActions)
     ├── BatteryInfoActivity.kt         tile long-press fallback (ACTION_QS_TILE_PREFERENCES)
     ├── BatteryRow.kt                  shared label/percent row composable (Main + BatteryInfo)
-    └── theme/Theme.kt                 Compose Material3 theme
+    └── theme/Theme.kt                 MaterialExpressiveTheme + dynamic color
 ```
 
 **Connection lifecycle.** `EarbudsRepository` is the *one* connection owner; every other class
@@ -82,26 +90,40 @@ frames are auto-acked independent of any outbound command in flight.
 
 Two payload families matter for tap actions, both under `MessageType.COMMAND1`:
 
-- **`0xc9` — unsolicited tap telemetry**, pushed unconditionally on every physical gesture
-  regardless of local assignment: ASCII event names `"keyLTap"`, `"keyRDoubleTap"`, `"keyLHold"`,
-  etc., plus resulting `"opPlay"`/`"opNext"` and unrelated `"rUnitWear"`/`"rUnitRemove"` in-ear
-  events. `Payload.parseTapTelemetry` (`Payload.kt:88-110`) tries two length-prefix byte offsets
-  since both shapes were observed live for the same dataType — matches the standalone probe's
-  `describe_c9` in `tools/xm5-probe/src/main.rs`.
+- **`0xc9` — tap telemetry, but only after a client asks.** The earbuds send none until sent
+  `Command.EnableTapTelemetry` (`0xc4 0x01 0x00`, `LOG_SET_STATUS` enabling the
+  `TIME_SERIES_OPERATIONLOG_NOTIFIER`), which `EarbudsRepository` sends right after `Init` on
+  every connection — decompiled from Sound Connect 13.2.1's `nf0.g$b`; confirmed live, no `0xc9`
+  frame arrived for any gesture without it. Once enabled, telemetry fires unconditionally on every
+  physical gesture regardless of local assignment: ASCII event names `"keyLTap"`,
+  `"keyRDoubleTap"`, `"keyLHold"`, etc., plus resulting `"opPlay"`/`"opNext"` and unrelated
+  `"rUnitWear"`/`"rUnitRemove"` in-ear events. `Payload.parseTapTelemetry` (`Payload.kt:88-110`)
+  tries two length-prefix byte offsets since both shapes were observed live for the same dataType
+  — matches the standalone probe's `describe_c9` in `tools/xm5-probe/src/main.rs`. A separate
+  `LogInquiredType.ACTION_LOG_NOTIFIER` (type `0x00`) exists at the same opcode; it only makes the
+  earbuds upload a JSON usage-statistics blob, not gesture events — don't confuse the two.
 - **`0xf6`/`0xf7`/`0xf8` (param id `0x03`, `ASSIGNABLE_SETTINGS_PARAM_ID`)** — GET/RET/SET of
   touch-sensor presets. **One combined record for both earbuds**, content
   `[0x02, leftPresetByte, rightPresetByte]` (`Command.kt:10-21`). Proved live: changing only the
   third content byte flips the right earbud's behavior independently of the left; an exhaustive
   sweep of every responsive param id in Command1's `0x00..0x70` and Command2's `0x00..0x10` found
-  no second, per-side record. **Never hand-construct a raw `SetAssignablePresets` without reading
-  current state first for the untouched side** — `EarbudsRepository.setAssignablePreset(side, preset)` does a race-free read-modify-write (`onSubscription`-gated GET, then combined SET).
+  no second, per-side record. **Never write `SetAssignablePresets` without both intended values**
+  — the only writer is `syncEarbudPresets` (`tapaction/EarbudPresetSync.kt`), which GETs the live
+  record, fills any missing stored base preset from it, then SETs
+  `TapActionStore.effectivePreset()` for both sides via `EarbudsRepository.setAssignablePresets`.
 
 Only 3 of `AssignablePreset`'s 32 wire values (`AssignablePreset.kt:21-49`) are ever offered by
 Sound Connect's own UI: `AMBIENT_SOUND_CONTROL_QUICK_ACCESS`, `PLAYBACK_CONTROL`, `NO_FUNCTION`
-("Not Assigned") — mirrored in `TapActionsActivity.LOCAL_REACTION_MODES`
-(`TapActionsActivity.kt:291-296`). `NO_FUNCTION` silences a side's local reactions while `0xc9`
-gesture detection keeps firing exactly as before — the mechanism this app uses to hand a side over
-to fully custom actions without losing gesture detection.
+("Not Assigned") — mirrored in `TapActionsActivity.BASE_PRESET_OPTIONS`. `NO_FUNCTION` silences a
+whole side's local reactions while `0xc9` gesture detection keeps firing exactly as before; there
+is no per-gesture silencing. Hand-over is therefore automatic and per side: while custom actions
+are on, a side with any non-`Default` gesture runs `NO_FUNCTION`, and `TapActionService` emulates
+that side's remaining default gestures from `nativeReaction(basePreset, gesture)` (Quick Attention
+and Quick Access can't be emulated). Rapid 4+-tap volume (`rapidTapVolume`) is lost too: it sends
+only after-the-fact `opRepeatVol*`/`opVol*` records, and a `NO_FUNCTION` side sends nothing for it.
+No other preset byte works as a replacement (the earbuds reject all but `0x10`/`0x20`/`0x35`/`0xff`,
+and `0x10` ignores rapid taps). Turning custom actions off restores each side's stored base
+preset. `TapActionService` resyncs on every `Connected` transition.
 
 ## Key Directories
 
@@ -183,8 +205,10 @@ before using the other.
   rather than throwing on unrecognized/malformed input — unknown payloads are silently ignored, not
   logged as errors (only true frame desync throws `FrameSyncException`).
 - **SharedPreferences, not a heavier storage layer**, for the small tap-action config
-  (`TapActionStore`: one bool flag + up to 8 package-name strings) — don't introduce Room/DataStore
-  for data this size without a concrete reason.
+  (`TapActionStore`: one bool flag, 8 `action_*` kind strings plus `pkg_*` package names, 2
+  `base_preset_*` ints). 1.1-era `pkg_*`-only entries decode as `LaunchApp`; the `action_*` kind
+  literals in `TapAction.kt` are a storage format, never rename them. Don't introduce
+  Room/DataStore for data this size without a concrete reason.
 - **Package-name-keyed app launching** avoids the `QUERY_ALL_PACKAGES` permission via a narrow
   `<queries>` manifest declaration (`MAIN`/`LAUNCHER` intent) — preserve this pattern for any
   future "list installed apps" feature.
@@ -202,7 +226,10 @@ before using the other.
 - `app/build.gradle.kts` — `compileSdk`/`minSdk`/`targetSdk` (37/31/37), signing configs,
   `isMinifyEnabled` release config.
 - `gradle/libs.versions.toml` — version catalog (AGP 9.2.0, Kotlin 2.3.20, Compose BOM
-  2026.01.00, coroutines 1.11.0, JUnit 4.13.2).
+  2026.01.00 with `material3` pinned to `1.5.0-alpha28` for the Expressive APIs, coroutines 1.11.0,
+  JUnit 4.13.2). The pin pulls Compose core to `1.13.0-alpha01`. Don't switch to
+  `compose-bom-alpha` 2026.09.00: its `1.13.0-alpha03` modules need compileSdk 37.1 (platform
+  `android-37.1`), which `devenv.nix` does not provision.
 - `devenv.nix` — provisions the Android SDK/JDK/Gradle; do not add `languages.kotlin.enable` (see
   Runtime/Tooling below).
 - `tools/xm5-probe/src/main.rs` — one-shot protocol-sweep + live tap-telemetry listener CLI; reach

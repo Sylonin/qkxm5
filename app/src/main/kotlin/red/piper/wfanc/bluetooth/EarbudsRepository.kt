@@ -25,6 +25,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import red.piper.wfanc.DebugLog
 
 /** The Sony SPP service UUID the WF-1000XM5 advertises for its companion-app control channel. */
 private val SONY_HEADPHONES_SERVICE_UUID: UUID =
@@ -184,26 +185,21 @@ class EarbudsRepository(private val appContext: Context) {
       }
 
   /**
-   * Binds [preset] to every touch-sensor gesture on [side] at once. Both sides share a single wire
-   * record ([Command.SetAssignablePresets] always writes both), so this first reads the combined
-   * state to preserve the other side's current preset, then writes back with just [side] changed.
-   * Used both to display the current presets in the UI and, via [AssignablePreset.NO_FUNCTION], to
-   * silence a side's local reactions so [tapEvents] becomes the only thing that happens.
+   * Writes both sides' touch-sensor presets. Both sides share one wire record
+   * ([Command.SetAssignablePresets]), so callers must pass both intended values; the only caller,
+   * `syncEarbudPresets`, reads the live record first via [refreshAssignablePresets].
    */
-  suspend fun setAssignablePreset(side: EarbudSide, preset: AssignablePreset) =
+  suspend fun setAssignablePresets(left: AssignablePreset, right: AssignablePreset) =
       withContext(Dispatchers.IO) {
         val conn = ensureConnected(force = true)
-        val current = awaitAssignablePresetsStatus(conn)
-        val left = if (side == EarbudSide.LEFT) preset else current.left ?: preset
-        val right = if (side == EarbudSide.RIGHT) preset else current.right ?: preset
         conn.send(Command.SetAssignablePresets(left, right))
         _leftPreset.value = left
         _rightPreset.value = right
       }
 
-  suspend fun refreshAssignablePresets() =
+  suspend fun refreshAssignablePresets(force: Boolean = false) =
       withContext(Dispatchers.IO) {
-        val conn = ensureConnected()
+        val conn = ensureConnected(force)
         val status = awaitAssignablePresetsStatus(conn)
         _leftPreset.value = status.left
         _rightPreset.value = status.right
@@ -259,7 +255,10 @@ class EarbudsRepository(private val appContext: Context) {
         watchForDisconnect(newConnection, payloadsJob)
 
         try {
-          withTimeout(HANDSHAKE_TIMEOUT_MS) { newConnection.send(Command.Init) }
+          withTimeout(HANDSHAKE_TIMEOUT_MS) {
+            newConnection.send(Command.Init)
+            newConnection.send(Command.EnableTapTelemetry)
+          }
         } catch (e: Exception) {
           newConnection.close()
           _connectionState.value = ConnectionState.Failed(e.message ?: "handshake failed")
@@ -297,6 +296,7 @@ class EarbudsRepository(private val appContext: Context) {
 
   private suspend fun collectPayloads(conn: EarbudsConnection) {
     conn.payloads.collect { payload ->
+      DebugLog.d(TAG) { "payload received: $payload" }
       when (payload) {
         is Payload.AncStatus -> _ancMode.value = payload.mode
         is Payload.BatteryLevel -> updateBattery(payload.info)

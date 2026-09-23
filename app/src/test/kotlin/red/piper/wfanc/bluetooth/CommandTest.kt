@@ -93,6 +93,11 @@ class CommandTest {
   }
 
   @Test
+  fun `EnableTapTelemetry payload turns on the time-series operation log`() {
+    assertArrayEquals(byteArrayOf(0xc4.toByte(), 0x01, 0x00), Command.EnableTapTelemetry.payload())
+  }
+
+  @Test
   fun `SetAssignablePresets payload writes both sides into one combined record`() {
     assertArrayEquals(
         byteArrayOf(0xf8.toByte(), 0x03, 0x02, 0x35, 0x20),

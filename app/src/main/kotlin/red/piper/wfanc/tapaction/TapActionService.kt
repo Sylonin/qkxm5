@@ -4,19 +4,27 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.os.IBinder
 import android.util.Log
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import red.piper.wfanc.DebugLog
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
+import red.piper.wfanc.bluetooth.AncMode
+import red.piper.wfanc.bluetooth.ConnectionState
 import red.piper.wfanc.bluetooth.EarbudsRepository
 import red.piper.wfanc.bluetooth.TapGesture
 import red.piper.wfanc.ui.MainActivity
@@ -28,14 +36,17 @@ private const val NOTIFICATION_ID = 2 // distinct from any tile-related notifica
 /**
  * Foreground service that holds a permanent lease on [EarbudsRepository] -- keeping its Bluetooth
  * connection, and therefore [EarbudsRepository.tapEvents], alive independent of any visible
- * activity or quick-settings tile -- and launches whichever app [TapActionStore] has configured for
- * each physical gesture as it's detected. Started/stopped from the "Custom tap actions" switch in
- * [red.piper.wfanc.ui.TapActionsActivity]; not started automatically at boot, since setting it up
- * always requires visiting that screen first anyway.
+ * activity or quick-settings tile -- and performs the [TapAction] that [TapActionStore] has
+ * configured for each physical gesture as it's detected. A side with any customized gesture is
+ * silenced on the earbuds, so this service also emulates that side's remaining earbud-default
+ * gestures, and it resyncs the presets ([syncEarbudPresets]) on every (re)connect. Started/stopped
+ * from the "Custom tap actions" switch in [red.piper.wfanc.ui.TapActionsActivity]; not started
+ * automatically at boot, since setting it up always requires visiting that screen first anyway.
  */
 class TapActionService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private var collectJob: Job? = null
+  private var syncJob: Job? = null
 
   private val repository: EarbudsRepository
     get() = (application as WfancApp).earbudsRepository
@@ -54,7 +65,17 @@ class TapActionService : Service() {
     if (collectJob == null) {
       repository.acquire()
       collectJob = serviceScope.launch {
-        repository.tapEvents.collect { gesture -> onGesture(gesture) }
+        repository.tapEvents.collect { gesture ->
+          DebugLog.d(TAG) { "gesture received: $gesture" }
+          onGesture(gesture)
+        }
+      }
+      syncJob = serviceScope.launch {
+        launch { syncQuietly() } // opens the connection if none is open yet
+        repository.connectionState
+            .drop(1)
+            .filter { it == ConnectionState.Connected }
+            .collect { syncQuietly() }
       }
     }
     return START_STICKY
@@ -63,21 +84,79 @@ class TapActionService : Service() {
   override fun onDestroy() {
     collectJob?.cancel()
     collectJob = null
+    syncJob?.cancel()
+    syncJob = null
     repository.release()
     serviceScope.cancel()
     super.onDestroy()
   }
 
+  private suspend fun syncQuietly() {
+    runCatching { syncEarbudPresets(repository, store, force = false) }
+        .onFailure { Log.w(TAG, "failed to sync earbud touch presets", it) }
+  }
+
   private fun onGesture(gesture: TapGesture) {
-    val packageName = store.packageFor(gesture) ?: return
-    val launchIntent =
-        packageManager.getLaunchIntentForPackage(packageName)
-            ?: run {
-              Log.w(TAG, "configured package $packageName for $gesture is no longer launchable")
-              return
-            }
-    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    startActivity(launchIntent)
+    val action =
+        when (val configured = store.actionFor(gesture)) {
+          // An uncustomized side still runs its preset on the earbuds, which already reacted.
+          TapAction.Default ->
+              if (!store.isSideCustomized(gesture.side)) return
+              else nativeReaction(store.basePreset(gesture.side), gesture).emulation ?: return
+          else -> configured
+        }
+    DebugLog.d(TAG) { "gesture $gesture -> action $action" }
+    perform(action)
+  }
+
+  private fun perform(action: TapAction) {
+    when (action) {
+      TapAction.Default,
+      TapAction.DoNothing -> Unit
+      TapAction.PlayPause -> sendMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+      TapAction.NextTrack -> sendMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+      TapAction.PreviousTrack -> sendMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+      TapAction.VolumeUp -> adjustVolume(AudioManager.ADJUST_RAISE)
+      TapAction.VolumeDown -> adjustVolume(AudioManager.ADJUST_LOWER)
+      TapAction.SwitchNoiseControl ->
+          serviceScope.launch {
+            val next =
+                if (repository.ancMode.value == AncMode.NOISE_CANCELLING) AncMode.AMBIENT_SOUND
+                else AncMode.NOISE_CANCELLING
+            runCatching { repository.setAncMode(next) }
+                .onFailure { Log.w(TAG, "failed to switch noise control", it) }
+          }
+      TapAction.VoiceAssistant -> startActivitySafely(Intent(Intent.ACTION_VOICE_COMMAND))
+      is TapAction.LaunchApp -> {
+        val launchIntent =
+            packageManager.getLaunchIntentForPackage(action.packageName)
+                ?: run {
+                  Log.w(TAG, "configured package ${action.packageName} is no longer launchable")
+                  return
+                }
+        startActivitySafely(launchIntent)
+      }
+    }
+  }
+
+  private fun sendMediaKey(code: Int) {
+    val audioManager = getSystemService(AudioManager::class.java)
+    audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+    audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+  }
+
+  private fun adjustVolume(direction: Int) {
+    getSystemService(AudioManager::class.java)
+        .adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+  }
+
+  private fun startActivitySafely(intent: Intent) {
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+      startActivity(intent)
+    } catch (e: ActivityNotFoundException) {
+      Log.w(TAG, "no activity for $intent", e)
+    }
   }
 
   private fun createNotificationChannel() {

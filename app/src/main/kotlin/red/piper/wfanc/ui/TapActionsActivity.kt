@@ -9,35 +9,34 @@ import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,13 +44,13 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -65,16 +64,24 @@ import red.piper.wfanc.bluetooth.AssignablePreset
 import red.piper.wfanc.bluetooth.EarbudSide
 import red.piper.wfanc.bluetooth.EarbudsRepository
 import red.piper.wfanc.bluetooth.TapGesture
+import red.piper.wfanc.tapaction.GestureKind
+import red.piper.wfanc.tapaction.NativeReaction
+import red.piper.wfanc.tapaction.TapAction
 import red.piper.wfanc.tapaction.TapActionService
 import red.piper.wfanc.tapaction.TapActionStore
+import red.piper.wfanc.tapaction.kind
+import red.piper.wfanc.tapaction.nativeReaction
+import red.piper.wfanc.tapaction.rapidTapVolume
+import red.piper.wfanc.tapaction.syncEarbudPresets
 import red.piper.wfanc.ui.theme.WfancTheme
 
 /**
- * Lets the user bind any installed app to any of the eight touch-sensor gestures the earbuds can
- * detect (see [TapGesture]), and toggle the [TapActionService] that acts on them in the background.
- * Left and right earbud presets share one wire record (see
- * [red.piper.wfanc.bluetooth.Command.SetAssignablePresets]), so "silence local reactions" is
- * offered independently for each side but always writes both back together.
+ * Lets the user bind a [TapAction] to any of the eight touch-sensor gestures the earbuds detect
+ * (see [TapGesture]), pick each side's "earbud default" preset, and toggle the [TapActionService]
+ * that acts on them in the background. The earbuds can only silence a whole side, so customizing
+ * any gesture hands that side over: while the service is on, the side runs
+ * [AssignablePreset.NO_FUNCTION] and the service emulates its remaining default gestures. Turning
+ * the service off restores each side's earbud default.
  */
 class TapActionsActivity : ComponentActivity() {
   private val repository by lazy { (application as WfancApp).earbudsRepository }
@@ -82,6 +89,7 @@ class TapActionsActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
     setContent {
       WfancTheme {
         Surface { TapActionsScreen(repository, store, onBack = { finish() }) }
@@ -133,23 +141,97 @@ private fun rememberLaunchableApps(context: Context): List<LaunchableApp> =
         }
         .value
 
-private fun TapGesture.displayName(): String {
-  val side = if (side == EarbudSide.LEFT) "Left" else "Right"
-  val gesture =
-      when (this) {
-        TapGesture.LEFT_TAP,
-        TapGesture.RIGHT_TAP -> "Tap"
-        TapGesture.LEFT_DOUBLE_TAP,
-        TapGesture.RIGHT_DOUBLE_TAP -> "Double tap"
-        TapGesture.LEFT_TRIPLE_TAP,
-        TapGesture.RIGHT_TRIPLE_TAP -> "Triple tap"
-        TapGesture.LEFT_HOLD,
-        TapGesture.RIGHT_HOLD -> "Hold"
-      }
-  return "$side · $gesture"
+private val BASE_PRESET_OPTIONS =
+    listOf(
+        AssignablePreset.PLAYBACK_CONTROL to R.string.tap_action_mode_playback,
+        AssignablePreset.AMBIENT_SOUND_CONTROL_QUICK_ACCESS to R.string.tap_action_mode_anc,
+        AssignablePreset.NO_FUNCTION to R.string.tap_action_mode_none,
+    )
+
+/** Explicit choices offered in the picker, after "Earbud default" and before "Open an app". */
+private val PICKABLE_ACTIONS =
+    listOf(
+        TapAction.DoNothing,
+        TapAction.PlayPause,
+        TapAction.NextTrack,
+        TapAction.PreviousTrack,
+        TapAction.VolumeUp,
+        TapAction.VolumeDown,
+        TapAction.SwitchNoiseControl,
+        TapAction.VoiceAssistant,
+    )
+
+private fun TapGesture.labelRes(): Int =
+    when (kind()) {
+      GestureKind.TAP -> R.string.tap_gesture_tap
+      GestureKind.DOUBLE_TAP -> R.string.tap_gesture_double_tap
+      GestureKind.TRIPLE_TAP -> R.string.tap_gesture_triple_tap
+      GestureKind.HOLD -> R.string.tap_gesture_hold
+    }
+
+private fun NativeReaction.labelRes(): Int =
+    when (this) {
+      NativeReaction.PLAY_PAUSE -> R.string.tap_action_play_pause
+      NativeReaction.NEXT_TRACK -> R.string.tap_action_next_track
+      NativeReaction.PREVIOUS_TRACK -> R.string.tap_action_previous_track
+      NativeReaction.SWITCH_NOISE_CONTROL -> R.string.tap_action_switch_noise_control
+      NativeReaction.VOICE_ASSISTANT -> R.string.tap_action_voice_assistant
+      NativeReaction.QUICK_ATTENTION -> R.string.native_quick_attention
+      NativeReaction.QUICK_ACCESS -> R.string.native_quick_access
+      NativeReaction.NONE -> R.string.tap_action_nothing
+    }
+
+private fun TapAction.labelRes(): Int =
+    when (this) {
+      TapAction.Default -> R.string.tap_action_default
+      TapAction.DoNothing -> R.string.tap_action_nothing
+      TapAction.PlayPause -> R.string.tap_action_play_pause
+      TapAction.NextTrack -> R.string.tap_action_next_track
+      TapAction.PreviousTrack -> R.string.tap_action_previous_track
+      TapAction.VolumeUp -> R.string.tap_action_volume_up
+      TapAction.VolumeDown -> R.string.tap_action_volume_down
+      TapAction.SwitchNoiseControl -> R.string.tap_action_switch_noise_control
+      TapAction.VoiceAssistant -> R.string.tap_action_voice_assistant
+      is TapAction.LaunchApp -> R.string.tap_action_launch_app
+    }
+
+/**
+ * What "Earbud default" does for [gesture] under [base]. [handedOver] marks a side the app has
+ * silenced, where reactions the phone can't emulate stop working.
+ */
+@Composable
+private fun defaultActionLabel(
+    gesture: TapGesture,
+    base: AssignablePreset?,
+    handedOver: Boolean,
+): String {
+  if (base == null) return stringResource(R.string.tap_action_default)
+  val reaction = nativeReaction(base, gesture)
+  val reactionLabel = stringResource(reaction.labelRes())
+  return if (handedOver && reaction.emulation == null) {
+    stringResource(R.string.tap_action_default_unavailable, reactionLabel)
+  } else {
+    stringResource(R.string.tap_action_default_with, reactionLabel)
+  }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun actionLabel(
+    action: TapAction,
+    defaultLabel: String,
+    apps: List<LaunchableApp>,
+): String =
+    when (action) {
+      TapAction.Default -> defaultLabel
+      is TapAction.LaunchApp ->
+          stringResource(
+              R.string.tap_action_launch_app_named,
+              apps.find { it.packageName == action.packageName }?.label ?: action.packageName,
+          )
+      else -> stringResource(action.labelRes())
+    }
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun TapActionsScreen(
     repository: EarbudsRepository,
@@ -163,10 +245,13 @@ private fun TapActionsScreen(
   val apps = rememberLaunchableApps(context)
 
   var serviceEnabled by remember { mutableStateOf(store.enabled) }
-  var mapping by remember {
-    mutableStateOf(TapGesture.entries.associateWith { store.packageFor(it) })
+  var actions by remember {
+    mutableStateOf(TapGesture.entries.associateWith { store.actionFor(it) })
   }
-  var pickerForGesture by remember { mutableStateOf<TapGesture?>(null) }
+  var storedBase by remember {
+    mutableStateOf(EarbudSide.entries.associateWith { store.basePreset(it) })
+  }
+  var pickerFor by remember { mutableStateOf<TapGesture?>(null) }
 
   var hasNotificationPermission by remember {
     mutableStateOf(context.hasPostNotificationsPermission())
@@ -176,183 +261,225 @@ private fun TapActionsScreen(
         hasNotificationPermission = granted
       }
 
+  fun livePreset(side: EarbudSide) = if (side == EarbudSide.LEFT) leftPreset else rightPreset
+
+  // While custom actions are off, the earbuds (possibly changed via Sony's app) are the truth.
+  fun baseFor(side: EarbudSide): AssignablePreset? =
+      if (serviceEnabled) storedBase[side] else livePreset(side) ?: storedBase[side]
+
+  fun isCustomized(side: EarbudSide) = actions.any { (gesture, action) ->
+    gesture.side == side && action != TapAction.Default
+  }
+
+  fun sync() {
+    scope.launch { runCatching { syncEarbudPresets(repository, store, force = true) } }
+  }
+
   fun setServiceEnabled(enabled: Boolean) {
-    serviceEnabled = enabled
-    store.enabled = enabled
     val intent = Intent(context, TapActionService::class.java)
     if (enabled) {
+      for (side in EarbudSide.entries) {
+        val live = livePreset(side) ?: continue
+        // A live NO_FUNCTION with a stored base is most likely our own silencing whose restore
+        // failed, not the user's choice.
+        if (live != AssignablePreset.NO_FUNCTION || storedBase[side] == null) {
+          store.setBasePreset(side, live)
+        }
+      }
+      storedBase = EarbudSide.entries.associateWith { store.basePreset(it) }
+      store.enabled = true
+      serviceEnabled = true
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
       }
       ContextCompat.startForegroundService(context, intent)
     } else {
+      store.enabled = false
+      serviceEnabled = false
       context.stopService(intent)
+      sync()
     }
   }
 
+  fun setBase(side: EarbudSide, preset: AssignablePreset) {
+    store.setBasePreset(side, preset)
+    storedBase = storedBase + (side to preset)
+    sync()
+  }
+
+  val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
   Scaffold(
+      modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
       topBar = {
-        TopAppBar(
+        LargeFlexibleTopAppBar(
             title = { Text(stringResource(R.string.tap_action_title)) },
             navigationIcon = {
-              OutlinedButton(onClick = onBack) { Text(stringResource(R.string.close_button)) }
+              IconButton(onClick = onBack) {
+                Icon(
+                    painterResource(R.drawable.ic_arrow_back),
+                    contentDescription = stringResource(R.string.back_button),
+                )
+              }
             },
+            scrollBehavior = scrollBehavior,
         )
-      }
+      },
   ) { padding ->
-    Column(
-        modifier = Modifier.padding(padding).padding(16.dp).fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    LazyColumn(
+        modifier = Modifier.padding(horizontal = 16.dp),
+        contentPadding = padding,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-      Card(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.padding(16.dp).fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+      item {
+        SegmentedListItem(
+            checked = serviceEnabled,
+            onCheckedChange = ::setServiceEnabled,
+            shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
+            supportingContent = { Text(stringResource(R.string.tap_action_enable_subtitle)) },
+            trailingContent = { Switch(checked = serviceEnabled, onCheckedChange = null) },
         ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text(stringResource(R.string.tap_action_enable_title))
-            Text(
-                stringResource(R.string.tap_action_enable_subtitle),
-                style = MaterialTheme.typography.bodySmall,
-            )
-          }
-          Switch(checked = serviceEnabled, onCheckedChange = { setServiceEnabled(it) })
+          Text(stringResource(R.string.tap_action_enable_title))
         }
       }
-
-      for (gesture in TapGesture.entries) {
-        val app = apps.find { it.packageName == mapping[gesture] }
-        GestureRow(
-            gesture = gesture,
-            appLabel = app?.label ?: mapping[gesture],
-            onClick = { pickerForGesture = gesture },
-        )
-      }
-
-      Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          LocalReactionModeRow(
-              sideLabel = stringResource(R.string.tap_action_side_left),
-              preset = leftPreset,
-              onSelect = { preset ->
-                scope.launch {
-                  runCatching { repository.setAssignablePreset(EarbudSide.LEFT, preset) }
-                }
-              },
+      for (side in EarbudSide.entries) {
+        item {
+          Text(
+              stringResource(
+                  if (side == EarbudSide.LEFT) R.string.tap_action_side_left
+                  else R.string.tap_action_side_right
+              ),
+              style = MaterialTheme.typography.titleMedium,
+              modifier = Modifier.padding(top = 24.dp, bottom = 8.dp),
           )
-          LocalReactionModeRow(
-              sideLabel = stringResource(R.string.tap_action_side_right),
-              preset = rightPreset,
-              onSelect = { preset ->
-                scope.launch {
-                  runCatching { repository.setAssignablePreset(EarbudSide.RIGHT, preset) }
-                }
-              },
+          Text(
+              stringResource(R.string.tap_action_base_title),
+              style = MaterialTheme.typography.labelLarge,
+              modifier = Modifier.padding(bottom = 4.dp),
           )
+          ConnectedToggleGroup(
+              options = BASE_PRESET_OPTIONS,
+              selected = baseFor(side),
+              onSelect = { setBase(side, it) },
+              modifier = Modifier.padding(bottom = 8.dp),
+          )
+        }
+        val gestures = TapGesture.entries.filter { it.side == side }
+        val handedOver = serviceEnabled && isCustomized(side)
+        gestures.forEachIndexed { index, gesture ->
+          item(key = gesture.name) {
+            val defaultLabel = defaultActionLabel(gesture, baseFor(side), handedOver)
+            SegmentedListItem(
+                onClick = { pickerFor = gesture },
+                shapes = ListItemDefaults.segmentedShapes(index = index, count = gestures.size),
+                supportingContent = {
+                  Text(actionLabel(actions.getValue(gesture), defaultLabel, apps))
+                },
+            ) {
+              Text(stringResource(gesture.labelRes()))
+            }
+          }
+        }
+        rapidTapVolume(baseFor(side))?.let { volume ->
+          item(key = "rapid_${side.name}") {
+            val volumeLabel = stringResource(volume.labelRes())
+            Text(
+                stringResource(
+                    R.string.tap_gesture_rapid_note,
+                    if (handedOver) {
+                      stringResource(R.string.tap_action_default_unavailable, volumeLabel)
+                    } else {
+                      stringResource(R.string.tap_action_default_with, volumeLabel)
+                    },
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+          }
         }
       }
     }
   }
 
-  pickerForGesture?.let { gesture ->
-    AppPickerDialog(
+  pickerFor?.let { gesture ->
+    // Label as if the side were handed over, since picking any other action would hand it over.
+    val handedOver = serviceEnabled && isCustomized(gesture.side)
+    ActionPickerSheet(
+        current = actions.getValue(gesture),
+        defaultLabel = defaultActionLabel(gesture, baseFor(gesture.side), handedOver),
         apps = apps,
-        onDismiss = { pickerForGesture = null },
-        onPick = { packageName ->
-          store.setPackageFor(gesture, packageName)
-          mapping = mapping + (gesture to packageName)
-          pickerForGesture = null
+        onDismiss = { pickerFor = null },
+        onPick = { action ->
+          store.setActionFor(gesture, action)
+          actions = actions + (gesture to action)
+          pickerFor = null
+          if (serviceEnabled) sync()
         },
     )
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun GestureRow(gesture: TapGesture, appLabel: String?, onClick: () -> Unit) {
-  Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
-    Row(
-        modifier = Modifier.padding(12.dp).fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Text(gesture.displayName())
-      Text(
-          appLabel ?: stringResource(R.string.tap_action_not_set),
-          style = MaterialTheme.typography.bodySmall,
-      )
-    }
-  }
-}
-
-private val LOCAL_REACTION_MODES =
-    listOf(
-        AssignablePreset.NO_FUNCTION to R.string.tap_action_mode_silence,
-        AssignablePreset.PLAYBACK_CONTROL to R.string.tap_action_mode_playback,
-        AssignablePreset.AMBIENT_SOUND_CONTROL_QUICK_ACCESS to R.string.tap_action_mode_anc,
-    )
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun LocalReactionModeRow(
-    sideLabel: String,
-    preset: AssignablePreset?,
-    onSelect: (AssignablePreset) -> Unit,
-) {
-  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    Text(stringResource(R.string.tap_action_silence_title, sideLabel))
-    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-      LOCAL_REACTION_MODES.forEachIndexed { index, (mode, labelRes) ->
-        SegmentedButton(
-            selected = preset == mode,
-            onClick = { onSelect(mode) },
-            shape =
-                SegmentedButtonDefaults.itemShape(index = index, count = LOCAL_REACTION_MODES.size),
-        ) {
-          Text(stringResource(labelRes))
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun AppPickerDialog(
+private fun ActionPickerSheet(
+    current: TapAction,
+    defaultLabel: String,
     apps: List<LaunchableApp>,
     onDismiss: () -> Unit,
-    onPick: (String?) -> Unit,
+    onPick: (TapAction) -> Unit,
 ) {
-  Dialog(onDismissRequest = onDismiss) {
-    Surface(shape = RoundedCornerShape(16.dp), tonalElevation = 4.dp) {
-      Column(modifier = Modifier.heightIn(max = 480.dp).padding(vertical = 8.dp)) {
-        Text(
-            stringResource(R.string.tap_action_pick_app_title),
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
-        LazyColumn {
-          item {
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.tap_action_clear)) },
-                modifier = Modifier.clickable(onClick = { onPick(null) }),
-            )
+  var showingApps by remember { mutableStateOf(false) }
+  BackHandler(enabled = showingApps) { showingApps = false }
+  ModalBottomSheet(
+      onDismissRequest = onDismiss,
+      sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+  ) {
+    Text(
+        stringResource(
+            if (showingApps) R.string.tap_action_pick_app_title
+            else R.string.tap_action_pick_action_title
+        ),
+        style = MaterialTheme.typography.titleLarge,
+        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+    )
+    LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
+      if (showingApps) {
+        items(apps, key = { it.packageName }) { app ->
+          ListItem(
+              selected = (current as? TapAction.LaunchApp)?.packageName == app.packageName,
+              onClick = { onPick(TapAction.LaunchApp(app.packageName)) },
+              leadingContent = {
+                Image(
+                    bitmap =
+                        remember(app.packageName) { app.icon.toBitmap(96, 96).asImageBitmap() },
+                    contentDescription = null,
+                    modifier = Modifier.size(32.dp),
+                )
+              },
+          ) {
+            Text(app.label)
           }
-          items(apps, key = { it.packageName }) { app ->
-            ListItem(
-                headlineContent = { Text(app.label) },
-                leadingContent = {
-                  Image(
-                      bitmap =
-                          remember(app.packageName) { app.icon.toBitmap(96, 96).asImageBitmap() },
-                      contentDescription = null,
-                      modifier = Modifier.size(32.dp),
-                  )
-                },
-                modifier = Modifier.clickable(onClick = { onPick(app.packageName) }),
-            )
+        }
+      } else {
+        item {
+          ListItem(
+              selected = current == TapAction.Default,
+              onClick = { onPick(TapAction.Default) },
+          ) {
+            Text(defaultLabel)
+          }
+        }
+        items(PICKABLE_ACTIONS) { action ->
+          ListItem(selected = current == action, onClick = { onPick(action) }) {
+            Text(stringResource(action.labelRes()))
+          }
+        }
+        item {
+          ListItem(
+              selected = current is TapAction.LaunchApp,
+              onClick = { showingApps = true },
+          ) {
+            Text(stringResource(R.string.tap_action_launch_app))
           }
         }
       }

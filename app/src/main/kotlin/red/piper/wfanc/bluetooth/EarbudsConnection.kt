@@ -16,6 +16,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import red.piper.wfanc.DebugLog
+
+private const val TAG = "EarbudsConnection"
 
 /**
  * Owns one connected [BluetoothSocket] to a WF-1000XM5 and speaks Sony's frame protocol (see
@@ -97,6 +100,9 @@ class EarbudsConnection(private val socket: BluetoothSocket) : AutoCloseable {
 
       MessageType.COMMAND1,
       MessageType.COMMAND2 -> {
+        DebugLog.d(TAG) {
+          "raw $kind payload=${frame.payload.joinToString(" ") { "%02x".format(it) }}"
+        }
         parsePayload(kind, frame.payload)?.let { _payloads.emit(it) }
         runCatching {
           writeFrame(buildCommand(Command.Ack(respondingToSeq = frame.seqNum), seqNumber = 0))
