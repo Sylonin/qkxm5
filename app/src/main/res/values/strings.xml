@@ -39,6 +39,10 @@
   <string name="tap_action_mode_none">None</string>
   <string name="back_button">Back</string>
   <string name="tap_action_base_title">Earbud default</string>
+  <string name="tap_action_alone_title">Different actions when used alone</string>
+  <string name="tap_action_alone_subtitle">Used while the other earbud is in its case or disconnected</string>
+  <string name="tap_action_alone_active">In use now: the other earbud isn\'t connected</string>
+  <string name="tap_action_alone_base_title">Earbud default when alone</string>
   <string name="tap_gesture_tap">Tap</string>
   <string name="tap_gesture_double_tap">Double tap</string>
   <string name="tap_gesture_triple_tap">Triple tap</string>

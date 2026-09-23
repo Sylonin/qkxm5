@@ -17,8 +17,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import red.piper.wfanc.DebugLog
 import red.piper.wfanc.R
@@ -39,9 +41,11 @@ private const val NOTIFICATION_ID = 2 // distinct from any tile-related notifica
  * activity or quick-settings tile -- and performs the [TapAction] that [TapActionStore] has
  * configured for each physical gesture as it's detected. A side with any customized gesture is
  * silenced on the earbuds, so this service also emulates that side's remaining earbud-default
- * gestures, and it resyncs the presets ([syncEarbudPresets]) on every (re)connect. Started/stopped
- * from the "Custom tap actions" switch in [red.piper.wfanc.ui.TapActionsActivity]; not started
- * automatically at boot, since setting it up always requires visiting that screen first anyway.
+ * gestures, and it resyncs the presets ([syncEarbudPresets]) on every (re)connect. It also switches
+ * a side to its [TapProfile.ALONE] profile while that side is the only earbud connected. Started/
+ * stopped from the "Custom tap actions" switch in [red.piper.wfanc.ui.TapActionsActivity]; not
+ * started automatically at boot, since setting it up always requires visiting that screen first
+ * anyway.
  */
 class TapActionService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -72,6 +76,13 @@ class TapActionService : Service() {
       }
       syncJob = serviceScope.launch {
         launch { syncQuietly() } // opens the connection if none is open yet
+        launch {
+          repository.battery
+              .map { it.aloneSide() }
+              .distinctUntilChanged()
+              .drop(1) // the initial sync above covers the current state
+              .collect { syncQuietly() }
+        }
         repository.connectionState
             .drop(1)
             .filter { it == ConnectionState.Connected }
@@ -92,20 +103,27 @@ class TapActionService : Service() {
   }
 
   private suspend fun syncQuietly() {
-    runCatching { syncEarbudPresets(repository, store, force = false) }
+    runCatching {
+          // The reply arrives asynchronously; the aloneSide collector resyncs if it changes.
+          repository.refreshBatteryStatus()
+          syncEarbudPresets(repository, store, force = false)
+        }
         .onFailure { Log.w(TAG, "failed to sync earbud touch presets", it) }
   }
 
   private fun onGesture(gesture: TapGesture) {
+    val profile = store.activeProfile(gesture.side, repository.battery.value.aloneSide())
     val action =
-        when (val configured = store.actionFor(gesture)) {
+        when (val configured = store.actionFor(gesture, profile)) {
           // An uncustomized side still runs its preset on the earbuds, which already reacted.
           TapAction.Default ->
-              if (!store.isSideCustomized(gesture.side)) return
-              else nativeReaction(store.basePreset(gesture.side), gesture).emulation ?: return
+              if (!store.isSideCustomized(gesture.side, profile)) return
+              else
+                  nativeReaction(store.basePreset(gesture.side, profile), gesture).emulation
+                      ?: return
           else -> configured
         }
-    DebugLog.d(TAG) { "gesture $gesture -> action $action" }
+    DebugLog.d(TAG) { "gesture $gesture ($profile) -> action $action" }
     perform(action)
   }
 

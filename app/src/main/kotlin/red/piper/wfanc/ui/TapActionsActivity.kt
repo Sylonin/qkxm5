@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -69,6 +70,7 @@ import red.piper.wfanc.tapaction.NativeReaction
 import red.piper.wfanc.tapaction.TapAction
 import red.piper.wfanc.tapaction.TapActionService
 import red.piper.wfanc.tapaction.TapActionStore
+import red.piper.wfanc.tapaction.TapProfile
 import red.piper.wfanc.tapaction.kind
 import red.piper.wfanc.tapaction.nativeReaction
 import red.piper.wfanc.tapaction.rapidTapVolume
@@ -81,7 +83,8 @@ import red.piper.wfanc.ui.theme.WfancTheme
  * that acts on them in the background. The earbuds can only silence a whole side, so customizing
  * any gesture hands that side over: while the service is on, the side runs
  * [AssignablePreset.NO_FUNCTION] and the service emulates its remaining default gestures. Turning
- * the service off restores each side's earbud default.
+ * the service off restores each side's earbud default. Each side can also have a separate
+ * [TapProfile.ALONE] set, used while the other earbud is in its case or disconnected.
  */
 class TapActionsActivity : ComponentActivity() {
   private val repository by lazy { (application as WfancApp).earbudsRepository }
@@ -100,7 +103,12 @@ class TapActionsActivity : ComponentActivity() {
   override fun onStart() {
     super.onStart()
     repository.acquire()
-    lifecycleScope.launch { runCatching { repository.refreshAssignablePresets() } }
+    lifecycleScope.launch {
+      runCatching {
+        repository.refreshAssignablePresets()
+        repository.refreshBatteryStatus()
+      }
+    }
   }
 
   override fun onStop() {
@@ -242,16 +250,28 @@ private fun TapActionsScreen(
   val scope = rememberCoroutineScope()
   val leftPreset by repository.leftPreset.collectAsStateWithLifecycle()
   val rightPreset by repository.rightPreset.collectAsStateWithLifecycle()
+  val battery by repository.battery.collectAsStateWithLifecycle()
+  val aloneSide = battery.aloneSide()
   val apps = rememberLaunchableApps(context)
 
   var serviceEnabled by remember { mutableStateOf(store.enabled) }
   var actions by remember {
-    mutableStateOf(TapGesture.entries.associateWith { store.actionFor(it) })
+    mutableStateOf(
+        TapProfile.entries
+            .flatMap { profile -> TapGesture.entries.map { profile to it } }
+            .associateWith { (profile, gesture) -> store.actionFor(gesture, profile) }
+    )
   }
-  var storedBase by remember {
-    mutableStateOf(EarbudSide.entries.associateWith { store.basePreset(it) })
+  // ALONE falls back to NORMAL, so reload every entry after any base write.
+  fun loadBases(): Map<Pair<TapProfile, EarbudSide>, AssignablePreset?> =
+      TapProfile.entries
+          .flatMap { profile -> EarbudSide.entries.map { profile to it } }
+          .associateWith { (profile, side) -> store.basePreset(side, profile) }
+  var storedBase by remember { mutableStateOf(loadBases()) }
+  var aloneEnabled by remember {
+    mutableStateOf(EarbudSide.entries.associateWith { store.isAloneProfileEnabled(it) })
   }
-  var pickerFor by remember { mutableStateOf<TapGesture?>(null) }
+  var pickerFor by remember { mutableStateOf<Pair<TapProfile, TapGesture>?>(null) }
 
   var hasNotificationPermission by remember {
     mutableStateOf(context.hasPostNotificationsPermission())
@@ -264,11 +284,13 @@ private fun TapActionsScreen(
   fun livePreset(side: EarbudSide) = if (side == EarbudSide.LEFT) leftPreset else rightPreset
 
   // While custom actions are off, the earbuds (possibly changed via Sony's app) are the truth.
-  fun baseFor(side: EarbudSide): AssignablePreset? =
-      if (serviceEnabled) storedBase[side] else livePreset(side) ?: storedBase[side]
+  fun baseFor(side: EarbudSide, profile: TapProfile): AssignablePreset? {
+    val stored = storedBase[profile to side]
+    return if (profile == TapProfile.ALONE || serviceEnabled) stored else livePreset(side) ?: stored
+  }
 
-  fun isCustomized(side: EarbudSide) = actions.any { (gesture, action) ->
-    gesture.side == side && action != TapAction.Default
+  fun isCustomized(side: EarbudSide, profile: TapProfile) = actions.any { (key, action) ->
+    key.first == profile && key.second.side == side && action != TapAction.Default
   }
 
   fun sync() {
@@ -282,11 +304,11 @@ private fun TapActionsScreen(
         val live = livePreset(side) ?: continue
         // A live NO_FUNCTION with a stored base is most likely our own silencing whose restore
         // failed, not the user's choice.
-        if (live != AssignablePreset.NO_FUNCTION || storedBase[side] == null) {
-          store.setBasePreset(side, live)
+        if (live != AssignablePreset.NO_FUNCTION || storedBase[TapProfile.NORMAL to side] == null) {
+          store.setBasePreset(side, TapProfile.NORMAL, live)
         }
       }
-      storedBase = EarbudSide.entries.associateWith { store.basePreset(it) }
+      storedBase = loadBases()
       store.enabled = true
       serviceEnabled = true
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
@@ -301,10 +323,53 @@ private fun TapActionsScreen(
     }
   }
 
-  fun setBase(side: EarbudSide, preset: AssignablePreset) {
-    store.setBasePreset(side, preset)
-    storedBase = storedBase + (side to preset)
+  fun setBase(side: EarbudSide, profile: TapProfile, preset: AssignablePreset) {
+    store.setBasePreset(side, profile, preset)
+    storedBase = loadBases()
     sync()
+  }
+
+  fun setAloneEnabled(side: EarbudSide, enabled: Boolean) {
+    store.setAloneProfileEnabled(side, enabled)
+    aloneEnabled = aloneEnabled + (side to enabled)
+    if (serviceEnabled) sync()
+  }
+
+  fun LazyListScope.gestureRows(side: EarbudSide, profile: TapProfile) {
+    val gestures = TapGesture.entries.filter { it.side == side }
+    val handedOver = serviceEnabled && isCustomized(side, profile)
+    gestures.forEachIndexed { index, gesture ->
+      item(key = "${profile.name}_${gesture.name}") {
+        val defaultLabel = defaultActionLabel(gesture, baseFor(side, profile), handedOver)
+        SegmentedListItem(
+            onClick = { pickerFor = profile to gesture },
+            shapes = ListItemDefaults.segmentedShapes(index = index, count = gestures.size),
+            supportingContent = {
+              Text(actionLabel(actions.getValue(profile to gesture), defaultLabel, apps))
+            },
+        ) {
+          Text(stringResource(gesture.labelRes()))
+        }
+      }
+    }
+    rapidTapVolume(baseFor(side, profile))?.let { volume ->
+      item(key = "rapid_${profile.name}_${side.name}") {
+        val volumeLabel = stringResource(volume.labelRes())
+        Text(
+            stringResource(
+                R.string.tap_gesture_rapid_note,
+                if (handedOver) {
+                  stringResource(R.string.tap_action_default_unavailable, volumeLabel)
+                } else {
+                  stringResource(R.string.tap_action_default_with, volumeLabel)
+                },
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        )
+      }
+    }
   }
 
   val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -358,60 +423,63 @@ private fun TapActionsScreen(
           )
           ConnectedToggleGroup(
               options = BASE_PRESET_OPTIONS,
-              selected = baseFor(side),
-              onSelect = { setBase(side, it) },
+              selected = baseFor(side, TapProfile.NORMAL),
+              onSelect = { setBase(side, TapProfile.NORMAL, it) },
               modifier = Modifier.padding(bottom = 8.dp),
           )
         }
-        val gestures = TapGesture.entries.filter { it.side == side }
-        val handedOver = serviceEnabled && isCustomized(side)
-        gestures.forEachIndexed { index, gesture ->
-          item(key = gesture.name) {
-            val defaultLabel = defaultActionLabel(gesture, baseFor(side), handedOver)
-            SegmentedListItem(
-                onClick = { pickerFor = gesture },
-                shapes = ListItemDefaults.segmentedShapes(index = index, count = gestures.size),
-                supportingContent = {
-                  Text(actionLabel(actions.getValue(gesture), defaultLabel, apps))
-                },
-            ) {
-              Text(stringResource(gesture.labelRes()))
-            }
+        gestureRows(side, TapProfile.NORMAL)
+        item(key = "alone_${side.name}") {
+          val checked = aloneEnabled.getValue(side)
+          SegmentedListItem(
+              checked = checked,
+              onCheckedChange = { setAloneEnabled(side, it) },
+              shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
+              modifier = Modifier.padding(top = 16.dp),
+              supportingContent = {
+                Text(
+                    stringResource(
+                        if (serviceEnabled && aloneSide == side) R.string.tap_action_alone_active
+                        else R.string.tap_action_alone_subtitle
+                    )
+                )
+              },
+              trailingContent = { Switch(checked = checked, onCheckedChange = null) },
+          ) {
+            Text(stringResource(R.string.tap_action_alone_title))
           }
         }
-        rapidTapVolume(baseFor(side))?.let { volume ->
-          item(key = "rapid_${side.name}") {
-            val volumeLabel = stringResource(volume.labelRes())
+        if (aloneEnabled.getValue(side)) {
+          item(key = "alone_base_${side.name}") {
             Text(
-                stringResource(
-                    R.string.tap_gesture_rapid_note,
-                    if (handedOver) {
-                      stringResource(R.string.tap_action_default_unavailable, volumeLabel)
-                    } else {
-                      stringResource(R.string.tap_action_default_with, volumeLabel)
-                    },
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                stringResource(R.string.tap_action_alone_base_title),
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
+            )
+            ConnectedToggleGroup(
+                options = BASE_PRESET_OPTIONS,
+                selected = baseFor(side, TapProfile.ALONE),
+                onSelect = { setBase(side, TapProfile.ALONE, it) },
+                modifier = Modifier.padding(bottom = 8.dp),
             )
           }
+          gestureRows(side, TapProfile.ALONE)
         }
       }
     }
   }
 
-  pickerFor?.let { gesture ->
+  pickerFor?.let { (profile, gesture) ->
     // Label as if the side were handed over, since picking any other action would hand it over.
-    val handedOver = serviceEnabled && isCustomized(gesture.side)
+    val handedOver = serviceEnabled && isCustomized(gesture.side, profile)
     ActionPickerSheet(
-        current = actions.getValue(gesture),
-        defaultLabel = defaultActionLabel(gesture, baseFor(gesture.side), handedOver),
+        current = actions.getValue(profile to gesture),
+        defaultLabel = defaultActionLabel(gesture, baseFor(gesture.side, profile), handedOver),
         apps = apps,
         onDismiss = { pickerFor = null },
         onPick = { action ->
-          store.setActionFor(gesture, action)
-          actions = actions + (gesture to action)
+          store.setActionFor(gesture, profile, action)
+          actions = actions + ((profile to gesture) to action)
           pickerFor = null
           if (serviceEnabled) sync()
         },

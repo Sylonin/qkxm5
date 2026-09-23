@@ -56,7 +56,24 @@ sealed interface ConnectionState {
   data class Failed(val reason: String) : ConnectionState
 }
 
-data class EarbudsBatteryState(val left: Int? = null, val right: Int? = null, val case: Int? = null)
+data class EarbudsBatteryState(
+    val left: Int? = null,
+    val right: Int? = null,
+    val case: Int? = null,
+) {
+  /**
+   * The only earbud connected, or null if both are, neither is, or levels are unknown. An earbud in
+   * its case (disconnected) reports 0% in the `0x23`/`0x25` headphone battery record; confirmed
+   * live.
+   */
+  fun aloneSide(): EarbudSide? =
+      when {
+        left == null || right == null -> null
+        left > 0 && right == 0 -> EarbudSide.LEFT
+        right > 0 && left == 0 -> EarbudSide.RIGHT
+        else -> null
+      }
+}
 
 /**
  * Application-scoped gateway to a paired WF-1000XM5. Callers [acquire] a lease while they need a

@@ -51,7 +51,7 @@ red.piper.wfanc/
 │   └── TapActionService.kt            foreground service (connectedDevice type); permanent lease; performs/emulates actions
 └── ui/
     ├── MainActivity.kt                permission + manual controls + battery + "add tile" button
-    ├── TapActionsActivity.kt          per-side "earbud default" toggle group + per-gesture action picker sheet
+    ├── TapActionsActivity.kt          per-side "earbud default" toggle group + per-gesture action picker sheet, plus each side's optional "used alone" set
     ├── ConnectedToggleGroup.kt        M3 Expressive single-choice connected button group (Main + TapActions)
     ├── BatteryInfoActivity.kt         tile long-press fallback (ACTION_QS_TILE_PREFERENCES)
     ├── BatteryRow.kt                  shared label/percent row composable (Main + BatteryInfo)
@@ -124,6 +124,14 @@ only after-the-fact `opRepeatVol*`/`opVol*` records, and a `NO_FUNCTION` side se
 No other preset byte works as a replacement (the earbuds reject all but `0x10`/`0x20`/`0x35`/`0xff`,
 and `0x10` ignores rapid taps). Turning custom actions off restores each side's stored base
 preset. `TapActionService` resyncs on every `Connected` transition.
+
+**Used-alone profile.** Each side can enable a second `TapProfile.ALONE` set (own base preset and
+4 gestures) that `TapActionStore.activeProfile()` selects while custom actions are on and that side
+is the only earbud connected. Detection is `EarbudsBatteryState.aloneSide()`: an earbud in its
+case reports 0% in the headphone battery record, and the earbuds push that `0x25` notify within
+about a second of the lid closing (confirmed live, so there is no polling). `TapActionService`
+resyncs presets whenever `aloneSide()` changes; `SetAssignablePresets` is accepted while the
+other earbud is out.
 
 ## Key Directories
 
@@ -206,7 +214,8 @@ before using the other.
   logged as errors (only true frame desync throws `FrameSyncException`).
 - **SharedPreferences, not a heavier storage layer**, for the small tap-action config
   (`TapActionStore`: one bool flag, 8 `action_*` kind strings plus `pkg_*` package names, 2
-  `base_preset_*` ints). 1.1-era `pkg_*`-only entries decode as `LaunchApp`; the `action_*` kind
+  `base_preset_*` ints, and the same keys with a `solo_` prefix for `TapProfile.ALONE` plus 2
+  `solo_enabled_*` bools). 1.1-era `pkg_*`-only entries decode as `LaunchApp`; the `action_*` kind
   literals in `TapAction.kt` are a storage format, never rename them. Don't introduce
   Room/DataStore for data this size without a concrete reason.
 - **Package-name-keyed app launching** avoids the `QUERY_ALL_PACKAGES` permission via a narrow
