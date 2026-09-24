@@ -11,6 +11,8 @@
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
   <!-- TapActionBootReceiver: restarts the tap-action service after a reboot if it was on. -->
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+  <!-- Connect alert's optional status-bar chip (Android 16 Live Update). -->
+  <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS"/>
   <!-- Package-visibility: lets TapActionsActivity list every launchable app to bind to a
          gesture, without the sensitive, Play-Store-restricted QUERY_ALL_PACKAGES permission. -->
   <queries>

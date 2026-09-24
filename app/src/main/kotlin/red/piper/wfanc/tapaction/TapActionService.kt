@@ -305,6 +305,14 @@ class TapActionService : Service() {
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setAutoCancel(true)
             .setTimeoutAfter(CONNECT_ALERT_TIMEOUT_MS)
+            .apply {
+              // A Live Update (status-bar chip) must be ongoing; the timeout still removes it.
+              if (store.connectBatteryChip) {
+                setOngoing(true)
+                setRequestPromotedOngoing(true)
+                compactBattery(battery)?.let { setShortCriticalText(it) }
+              }
+            }
             .build()
     @Suppress("MissingPermission") // areNotificationsEnabled() above covers POST_NOTIFICATIONS
     notifications.notify(CONNECT_ALERT_ID, notification)
@@ -387,3 +395,14 @@ internal fun formatBattery(context: Context, battery: EarbudsBatteryState): Stri
       .joinToString(" · ")
       .ifEmpty { null }
 }
+
+/**
+ * "L80 R75" for the status-bar chip, which truncates past a few characters; buds in case omitted.
+ */
+internal fun compactBattery(battery: EarbudsBatteryState): String? =
+    listOfNotNull(
+            battery.left?.takeIf { it > 0 }?.let { "L$it" },
+            battery.right?.takeIf { it > 0 }?.let { "R$it" },
+        )
+        .joinToString(" ")
+        .ifEmpty { null }

@@ -8,6 +8,7 @@ import red.piper.wfanc.bluetooth.TapGesture
 private const val PREFS_NAME = "tap_actions"
 private const val KEY_ENABLED = "enabled"
 private const val KEY_CONNECT_BATTERY_ALERT = "connect_battery_alert"
+private const val KEY_CONNECT_BATTERY_CHIP = "connect_battery_chip"
 
 private fun packageKey(profile: TapProfile, gesture: TapGesture) =
     "${profile.keyPrefix}pkg_${gesture.name}"
@@ -53,6 +54,13 @@ class TapActionStore(context: Context) {
     get() = prefs.getBoolean(KEY_CONNECT_BATTERY_ALERT, true)
     set(value) {
       prefs.edit().putBoolean(KEY_CONNECT_BATTERY_ALERT, value).apply()
+    }
+
+  /** Whether the connect alert also requests a status-bar chip (Android 16 Live Update). */
+  var connectBatteryChip: Boolean
+    get() = prefs.getBoolean(KEY_CONNECT_BATTERY_CHIP, true)
+    set(value) {
+      prefs.edit().putBoolean(KEY_CONNECT_BATTERY_CHIP, value).apply()
     }
 
   fun actionFor(gesture: TapGesture, profile: TapProfile): TapAction =

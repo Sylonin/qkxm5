@@ -76,4 +76,6 @@
   <string name="connect_alert_title">Earbuds connected</string>
   <string name="connect_alert_setting_title">Show battery when earbuds connect</string>
   <string name="connect_alert_setting_subtitle">A short notification with each earbud\'s battery level</string>
+  <string name="connect_chip_setting_title">Show as status bar chip</string>
+  <string name="connect_chip_setting_subtitle">Also show the levels as a Live Update chip in the status bar</string>
 </resources>

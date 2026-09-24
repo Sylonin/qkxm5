@@ -256,6 +256,7 @@ private fun TapActionsScreen(
 
   var serviceEnabled by remember { mutableStateOf(store.enabled) }
   var connectBatteryAlert by remember { mutableStateOf(store.connectBatteryAlert) }
+  var connectBatteryChip by remember { mutableStateOf(store.connectBatteryChip) }
   var actions by remember {
     mutableStateOf(
         TapProfile.entries
@@ -391,6 +392,12 @@ private fun TapActionsScreen(
         )
       },
   ) { padding ->
+    val settingsRowCount =
+        when {
+          !serviceEnabled -> 1
+          !connectBatteryAlert -> 2
+          else -> 3
+        }
     LazyColumn(
         modifier = Modifier.padding(horizontal = 16.dp),
         contentPadding = padding,
@@ -400,8 +407,7 @@ private fun TapActionsScreen(
         SegmentedListItem(
             checked = serviceEnabled,
             onCheckedChange = ::setServiceEnabled,
-            shapes =
-                ListItemDefaults.segmentedShapes(index = 0, count = if (serviceEnabled) 2 else 1),
+            shapes = ListItemDefaults.segmentedShapes(index = 0, count = settingsRowCount),
             supportingContent = { Text(stringResource(R.string.tap_action_enable_subtitle)) },
             trailingContent = { Switch(checked = serviceEnabled, onCheckedChange = null) },
         ) {
@@ -417,13 +423,31 @@ private fun TapActionsScreen(
                 store.connectBatteryAlert = it
                 connectBatteryAlert = it
               },
-              shapes = ListItemDefaults.segmentedShapes(index = 1, count = 2),
+              shapes = ListItemDefaults.segmentedShapes(index = 1, count = settingsRowCount),
               supportingContent = {
                 Text(stringResource(R.string.connect_alert_setting_subtitle))
               },
               trailingContent = { Switch(checked = connectBatteryAlert, onCheckedChange = null) },
           ) {
             Text(stringResource(R.string.connect_alert_setting_title))
+          }
+        }
+        if (connectBatteryAlert) {
+          item(key = "connect_battery_chip") {
+            SegmentedListItem(
+                checked = connectBatteryChip,
+                onCheckedChange = {
+                  store.connectBatteryChip = it
+                  connectBatteryChip = it
+                },
+                shapes = ListItemDefaults.segmentedShapes(index = 2, count = settingsRowCount),
+                supportingContent = {
+                  Text(stringResource(R.string.connect_chip_setting_subtitle))
+                },
+                trailingContent = { Switch(checked = connectBatteryChip, onCheckedChange = null) },
+            ) {
+              Text(stringResource(R.string.connect_chip_setting_title))
+            }
           }
         }
       }

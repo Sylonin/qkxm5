@@ -114,6 +114,8 @@ only when the earbuds' Bluetooth link comes up (`ACTION_ACL_CONNECTED`), trying 
 times, 2s, 5s, and 10s after the link event. Its ongoing notification shows battery levels and
 changes only when the shown text would. The optional "Show battery when earbuds connect" alert
 reuses the same connect event, reads the battery once, and appears at most once per five minutes.
+Its "Show as status bar chip" sub-toggle requests an Android 16 Live Update, so the levels also
+appear as a status-bar chip (for example "L80 R75") until the alert's 6-second timeout removes it.
 
 The Bluetooth RFCOMM socket is the one thing that can meaningfully cost power (an open SPP
 connection keeps the local radio out of deep sniff/park power states), so its lifetime is kept as
