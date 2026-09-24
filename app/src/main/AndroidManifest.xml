@@ -9,6 +9,8 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <!-- TapActionBootReceiver: restarts the tap-action service after a reboot if it was on. -->
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
   <!-- Package-visibility: lets TapActionsActivity list every launchable app to bind to a
          gesture, without the sensitive, Play-Store-restricted QUERY_ALL_PACKAGES permission. -->
   <queries>
@@ -38,6 +40,12 @@
              red.piper.wfanc.tapaction.TapActionService for what acts on that binding. -->
     <activity android:name=".ui.TapActionsActivity" android:exported="false" android:theme="@style/Theme.Wfanc"/>
     <service android:name=".tapaction.TapActionService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
+    <receiver android:name=".tapaction.TapActionBootReceiver" android:exported="false">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED"/>
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+      </intent-filter>
+    </receiver>
     <service android:name=".tile.NoiseCancellingTileService" android:exported="true" android:icon="@drawable/ic_tile_off" android:label="@string/tile_name" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
       <intent-filter>
         <action android:name="android.service.quicksettings.action.QS_TILE"/>
