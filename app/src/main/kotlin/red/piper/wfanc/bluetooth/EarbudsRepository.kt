@@ -111,6 +111,13 @@ class EarbudsRepository(private val appContext: Context) {
   private val _rightPreset = MutableStateFlow<AssignablePreset?>(null)
   val rightPreset: StateFlow<AssignablePreset?> = _rightPreset.asStateFlow()
 
+  private val _batteryReports = MutableSharedFlow<EarbudsBatteryState>(extraBufferCapacity = 4)
+  /**
+   * Every headphone battery record as it arrives, even one repeating the cached levels; [battery]
+   * alone can't tell a fresh reading from a stale one kept across a disconnect.
+   */
+  val batteryReports: SharedFlow<EarbudsBatteryState> = _batteryReports.asSharedFlow()
+
   /** Registers interest in a live connection, cancelling any pending idle disconnect. */
   fun acquire() {
     synchronized(leaseLock) {
@@ -184,6 +191,11 @@ class EarbudsRepository(private val appContext: Context) {
         conn.send(Command.GetBatteryStatus(BatteryType.HEADPHONES))
         conn.send(Command.GetBatteryStatus(BatteryType.CASE))
       }
+
+  /** Opens the connection now, ignoring the failure cooldown; for a known-fresh Bluetooth link. */
+  suspend fun connect() {
+    withContext(Dispatchers.IO) { ensureConnected(force = true) }
+  }
 
   /**
    * Reads the combined left/right preset record, sending [Command.GetAssignablePresets] and waiting
@@ -333,6 +345,7 @@ class EarbudsRepository(private val appContext: Context) {
           is EarbudsBattery.Case -> _battery.value.copy(case = info.percent)
           is EarbudsBattery.Buds -> _battery.value.copy(left = info.left, right = info.right)
         }
+    if (info is EarbudsBattery.Buds) _batteryReports.tryEmit(_battery.value)
   }
 
   @Suppress("MissingPermission") // gated on hasBluetoothConnectPermission() by the only caller

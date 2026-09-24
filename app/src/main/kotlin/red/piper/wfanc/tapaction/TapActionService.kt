@@ -1,32 +1,47 @@
 package red.piper.wfanc.tapaction
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothDevice
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import red.piper.wfanc.DebugLog
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
 import red.piper.wfanc.bluetooth.AncMode
 import red.piper.wfanc.bluetooth.ConnectionState
+import red.piper.wfanc.bluetooth.EarbudsBatteryState
 import red.piper.wfanc.bluetooth.EarbudsRepository
 import red.piper.wfanc.bluetooth.TapGesture
 import red.piper.wfanc.ui.MainActivity
@@ -34,6 +49,20 @@ import red.piper.wfanc.ui.MainActivity
 private const val TAG = "TapActionService"
 private const val NOTIFICATION_CHANNEL_ID = "tap_actions"
 private const val NOTIFICATION_ID = 2 // distinct from any tile-related notification ids
+private const val CONNECT_ALERT_CHANNEL_ID = "connect_battery"
+private const val CONNECT_ALERT_ID = 3
+private const val CONNECT_ALERT_TIMEOUT_MS = 6_000L
+private const val BATTERY_REPORT_WAIT_MS = 5_000L
+
+/** Link flaps (walking out of range) shouldn't re-alert; one alert per this window. */
+private const val CONNECT_ALERT_MIN_INTERVAL_MS = 5 * 60_000L
+
+/**
+ * Delays before each control-channel attempt after the earbuds' Bluetooth link comes up. The SPP
+ * service isn't always accepting yet the instant ACL connects; the list is bounded so an earbud
+ * that never offers it costs three attempts, not a retry loop.
+ */
+private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
 
 /**
  * Foreground service that holds a permanent lease on [EarbudsRepository] -- keeping its Bluetooth
@@ -42,10 +71,15 @@ private const val NOTIFICATION_ID = 2 // distinct from any tile-related notifica
  * configured for each physical gesture as it's detected. A side with any customized gesture is
  * silenced on the earbuds, so this service also emulates that side's remaining earbud-default
  * gestures, and it resyncs the presets ([syncEarbudPresets]) on every (re)connect. It also switches
- * a side to its [TapProfile.ALONE] profile while that side is the only earbud connected. Started/
- * stopped from the "Custom tap actions" switch in [red.piper.wfanc.ui.TapActionsActivity]; not
- * started automatically at boot, since setting it up always requires visiting that screen first
- * anyway.
+ * a side to its [TapProfile.ALONE] profile while that side is the only earbud connected.
+ *
+ * Its ongoing notification shows both earbuds' battery levels, and, if
+ * [TapActionStore.connectBatteryAlert] is on, a short heads-up notification shows them each time
+ * the earbuds connect. Nothing polls: the earbuds' Bluetooth link coming up
+ * ([BluetoothDevice.ACTION_ACL_CONNECTED]) triggers the reconnect, and battery changes arrive as
+ * earbud-pushed notify frames. Started from the "Custom tap actions" switch in
+ * [red.piper.wfanc.ui.TapActionsActivity], and again at boot and after an app update by
+ * [TapActionBootReceiver] if that switch is on.
  */
 class TapActionService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -59,15 +93,51 @@ class TapActionService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  private var reconnectJob: Job? = null
+  private var lastConnectAlertAt = 0L
+  private var aclReceiverRegistered = false
+
+  /** Reconnects the control channel when the earbuds' Bluetooth link comes back. */
+  private val aclReceiver =
+      object : BroadcastReceiver() {
+        @Suppress("MissingPermission") // BLUETOOTH_CONNECT is required to receive this broadcast
+        override fun onReceive(context: Context, intent: Intent) {
+          val device =
+              IntentCompat.getParcelableExtra(
+                  intent,
+                  BluetoothDevice.EXTRA_DEVICE,
+                  BluetoothDevice::class.java,
+              )
+          if (device?.name?.contains("WF-1000XM5") != true) return
+          reconnectJob?.cancel()
+          reconnectJob = serviceScope.launch { reconnectAfterLinkUp() }
+        }
+      }
+
   override fun onCreate() {
     super.onCreate()
-    createNotificationChannel()
+    createNotificationChannels()
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    startForegroundNotification()
+    startForeground(
+        NOTIFICATION_ID,
+        buildOngoingNotification(repository.connectionState.value, repository.battery.value),
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+    )
     if (collectJob == null) {
       repository.acquire()
+      aclReceiverRegistered =
+          runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    aclReceiver,
+                    IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+              }
+              .onFailure { Log.w(TAG, "can't watch for earbud connections", it) }
+              .isSuccess
       collectJob = serviceScope.launch {
         repository.tapEvents.collect { gesture ->
           DebugLog.d(TAG) { "gesture received: $gesture" }
@@ -76,6 +146,19 @@ class TapActionService : Service() {
       }
       syncJob = serviceScope.launch {
         launch { syncQuietly() } // opens the connection if none is open yet
+        launch {
+          // distinctUntilChanged: rebuild only when the shown text would change.
+          combine(repository.connectionState, repository.battery) { state, battery ->
+                (state == ConnectionState.Connected) to battery
+              }
+              .distinctUntilChanged()
+              .collect { (connected, battery) -> updateOngoingNotification(connected, battery) }
+        }
+        launch {
+          repository.connectionState
+              .filter { it == ConnectionState.Connected }
+              .collect { showConnectAlert() }
+        }
         launch {
           repository.battery
               .map { it.aloneSide() }
@@ -97,6 +180,9 @@ class TapActionService : Service() {
     collectJob = null
     syncJob?.cancel()
     syncJob = null
+    reconnectJob?.cancel()
+    if (aclReceiverRegistered) unregisterReceiver(aclReceiver)
+    getSystemService(NotificationManager::class.java).cancel(CONNECT_ALERT_ID)
     repository.release()
     serviceScope.cancel()
     super.onDestroy()
@@ -177,38 +263,127 @@ class TapActionService : Service() {
     }
   }
 
-  private fun createNotificationChannel() {
-    val channel =
+  private suspend fun reconnectAfterLinkUp() {
+    for (wait in RECONNECT_DELAYS_MS) {
+      delay(wait)
+      if (repository.connectionState.value == ConnectionState.Connected) return
+      runCatching { repository.connect() }
+          .onSuccess {
+            return
+          }
+          .onFailure { DebugLog.d(TAG) { "reconnect after link up failed: $it" } }
+    }
+  }
+
+  /**
+   * Posts the connect alert once a fresh battery reading arrives. It skips the alert if the earbuds
+   * don't report within [BATTERY_REPORT_WAIT_MS], since cached levels may be hours old.
+   */
+  private suspend fun showConnectAlert() {
+    if (!store.connectBatteryAlert) return
+    val now = SystemClock.elapsedRealtime()
+    if (lastConnectAlertAt != 0L && now - lastConnectAlertAt < CONNECT_ALERT_MIN_INTERVAL_MS) return
+    val battery =
+        withTimeoutOrNull(BATTERY_REPORT_WAIT_MS) {
+          repository.batteryReports
+              .onSubscription {
+                runCatching { repository.refreshBatteryStatus() }
+                    .onFailure { Log.w(TAG, "failed to read battery for connect alert", it) }
+              }
+              .first()
+        } ?: return
+    val text = formatBattery(this, battery) ?: return
+    val notifications = NotificationManagerCompat.from(this)
+    if (!notifications.areNotificationsEnabled()) return
+    lastConnectAlertAt = now
+    val notification =
+        NotificationCompat.Builder(this, CONNECT_ALERT_CHANNEL_ID)
+            .setContentTitle(getString(R.string.connect_alert_title))
+            .setContentText(text)
+            .setSmallIcon(R.drawable.ic_tile_noise_cancelling)
+            .setContentIntent(openAppIntent())
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setAutoCancel(true)
+            .setTimeoutAfter(CONNECT_ALERT_TIMEOUT_MS)
+            .build()
+    @Suppress("MissingPermission") // areNotificationsEnabled() above covers POST_NOTIFICATIONS
+    notifications.notify(CONNECT_ALERT_ID, notification)
+  }
+
+  private fun createNotificationChannels() {
+    val ongoing =
         NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
             getString(R.string.tap_action_notification_channel),
             NotificationManager.IMPORTANCE_LOW,
         )
-    getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    // High importance for a heads-up peek, but silent: it's a glance, not an alarm.
+    val connectAlert =
+        NotificationChannel(
+                CONNECT_ALERT_CHANNEL_ID,
+                getString(R.string.connect_alert_channel),
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+            .apply {
+              setSound(null, null)
+              enableVibration(false)
+            }
+    getSystemService(NotificationManager::class.java)
+        .createNotificationChannels(listOf(ongoing, connectAlert))
   }
 
-  private fun startForegroundNotification() {
-    val openApp =
-        PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE,
-        )
-    val notification =
-        NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
-            .setContentTitle(getString(R.string.tap_action_notification_title))
-            .setContentText(getString(R.string.tap_action_notification_text))
-            .setSmallIcon(R.drawable.ic_tile_noise_cancelling)
-            .setContentIntent(openApp)
-            .setOngoing(true)
-            .build()
-    // minSdk 31 is already >= the API 29 threshold where the typed startForeground overload
-    // exists, and API 34+ requires a foregroundServiceType to be specified either way.
-    startForeground(
-        NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-    )
+  private fun openAppIntent(): PendingIntent =
+      PendingIntent.getActivity(
+          this,
+          0,
+          Intent(this, MainActivity::class.java),
+          PendingIntent.FLAG_IMMUTABLE,
+      )
+
+  private fun buildOngoingNotification(
+      state: ConnectionState,
+      battery: EarbudsBatteryState,
+  ): Notification =
+      NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+          .setContentTitle(getString(R.string.tap_action_notification_title))
+          .setContentText(
+              if (state == ConnectionState.Connected) formatBattery(this, battery)
+              else getString(R.string.tap_action_notification_disconnected)
+          )
+          .setSmallIcon(R.drawable.ic_tile_noise_cancelling)
+          .setContentIntent(openAppIntent())
+          .setOngoing(true)
+          .setOnlyAlertOnce(true)
+          .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+          .build()
+
+  private fun updateOngoingNotification(connected: Boolean, battery: EarbudsBatteryState) {
+    val notifications = NotificationManagerCompat.from(this)
+    if (!notifications.areNotificationsEnabled()) return
+    val state = if (connected) ConnectionState.Connected else ConnectionState.Disconnected
+    @Suppress("MissingPermission") // areNotificationsEnabled() above covers POST_NOTIFICATIONS
+    notifications.notify(NOTIFICATION_ID, buildOngoingNotification(state, battery))
   }
+}
+
+/**
+ * "L 80% · R in case · Case 60%", or null if no level is known. A bud in its case reports 0% (see
+ * [EarbudsBatteryState.aloneSide]), so 0 means "in case", not "empty".
+ */
+internal fun formatBattery(context: Context, battery: EarbudsBatteryState): String? {
+  fun bud(percent: Int) =
+      if (percent == 0) context.getString(R.string.battery_in_case)
+      else context.getString(R.string.battery_percent, percent)
+  return listOfNotNull(
+          battery.left?.let { context.getString(R.string.battery_side_left, bud(it)) },
+          battery.right?.let { context.getString(R.string.battery_side_right, bud(it)) },
+          battery.case?.let {
+            context.getString(
+                R.string.battery_side_case,
+                context.getString(R.string.battery_percent, it),
+            )
+          },
+      )
+      .joinToString(" · ")
+      .ifEmpty { null }
 }

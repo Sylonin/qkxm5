@@ -255,6 +255,7 @@ private fun TapActionsScreen(
   val apps = rememberLaunchableApps(context)
 
   var serviceEnabled by remember { mutableStateOf(store.enabled) }
+  var connectBatteryAlert by remember { mutableStateOf(store.connectBatteryAlert) }
   var actions by remember {
     mutableStateOf(
         TapProfile.entries
@@ -399,11 +400,31 @@ private fun TapActionsScreen(
         SegmentedListItem(
             checked = serviceEnabled,
             onCheckedChange = ::setServiceEnabled,
-            shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
+            shapes =
+                ListItemDefaults.segmentedShapes(index = 0, count = if (serviceEnabled) 2 else 1),
             supportingContent = { Text(stringResource(R.string.tap_action_enable_subtitle)) },
             trailingContent = { Switch(checked = serviceEnabled, onCheckedChange = null) },
         ) {
           Text(stringResource(R.string.tap_action_enable_title))
+        }
+      }
+      // Only the running service watches for connections, so the alert needs it on.
+      if (serviceEnabled) {
+        item(key = "connect_battery_alert") {
+          SegmentedListItem(
+              checked = connectBatteryAlert,
+              onCheckedChange = {
+                store.connectBatteryAlert = it
+                connectBatteryAlert = it
+              },
+              shapes = ListItemDefaults.segmentedShapes(index = 1, count = 2),
+              supportingContent = {
+                Text(stringResource(R.string.connect_alert_setting_subtitle))
+              },
+              trailingContent = { Switch(checked = connectBatteryAlert, onCheckedChange = null) },
+          ) {
+            Text(stringResource(R.string.connect_alert_setting_title))
+          }
         }
       }
       for (side in EarbudSide.entries) {

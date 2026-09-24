@@ -7,6 +7,7 @@ import red.piper.wfanc.bluetooth.TapGesture
 
 private const val PREFS_NAME = "tap_actions"
 private const val KEY_ENABLED = "enabled"
+private const val KEY_CONNECT_BATTERY_ALERT = "connect_battery_alert"
 
 private fun packageKey(profile: TapProfile, gesture: TapGesture) =
     "${profile.keyPrefix}pkg_${gesture.name}"
@@ -45,6 +46,13 @@ class TapActionStore(context: Context) {
     get() = prefs.getBoolean(KEY_ENABLED, false)
     set(value) {
       prefs.edit().putBoolean(KEY_ENABLED, value).apply()
+    }
+
+  /** Whether [TapActionService] briefly shows battery levels each time the earbuds connect. */
+  var connectBatteryAlert: Boolean
+    get() = prefs.getBoolean(KEY_CONNECT_BATTERY_ALERT, true)
+    set(value) {
+      prefs.edit().putBoolean(KEY_CONNECT_BATTERY_ALERT, value).apply()
     }
 
   fun actionFor(gesture: TapGesture, profile: TapProfile): TapAction =

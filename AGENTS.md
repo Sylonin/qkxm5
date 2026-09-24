@@ -48,7 +48,8 @@ red.piper.wfanc/
 │   ├── TapAction.kt                   TapAction sealed interface + storage codec; NativeReaction per-preset gesture map
 │   ├── TapActionStore.kt              SharedPreferences: gesture -> TapAction, per-side base preset, service on/off
 │   ├── EarbudPresetSync.kt            syncEarbudPresets(): make the earbuds run store.effectivePreset() on both sides
-│   └── TapActionService.kt            foreground service (connectedDevice type); permanent lease; performs/emulates actions
+│   ├── TapActionService.kt            foreground service (connectedDevice type); permanent lease; performs/emulates actions; battery notification + connect alert; reconnects on ACL_CONNECTED
+│   └── TapActionBootReceiver.kt       restarts the service on BOOT_COMPLETED / MY_PACKAGE_REPLACED if enabled
 └── ui/
     ├── MainActivity.kt                permission + manual controls + battery + "add tile" button
     ├── TapActionsActivity.kt          per-side "earbud default" toggle group + per-gesture action picker sheet, plus each side's optional "used alone" set
@@ -213,7 +214,7 @@ before using the other.
   rather than throwing on unrecognized/malformed input — unknown payloads are silently ignored, not
   logged as errors (only true frame desync throws `FrameSyncException`).
 - **SharedPreferences, not a heavier storage layer**, for the small tap-action config
-  (`TapActionStore`: one bool flag, 8 `action_*` kind strings plus `pkg_*` package names, 2
+  (`TapActionStore`: `enabled` and `connect_battery_alert` bools, 8 `action_*` kind strings plus `pkg_*` package names, 2
   `base_preset_*` ints, and the same keys with a `solo_` prefix for `TapProfile.ALONE` plus 2
   `solo_enabled_*` bools). 1.1-era `pkg_*`-only entries decode as `LaunchApp`; the `action_*` kind
   literals in `TapAction.kt` are a storage format, never rename them. Don't introduce

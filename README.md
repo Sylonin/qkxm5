@@ -103,11 +103,17 @@ ported; the equalizer/codec/sound-pressure surface from that project was intenti
 
 ## Battery usage
 
-No foreground service, `WorkManager` job, `AlarmManager` schedule, wake lock, or boot receiver
-exists anywhere in this app — nothing runs unless the Quick Settings tile is visible or an
-activity is in the foreground, and there's no polling: the ANC mode/battery `StateFlow`s only
-update from unsolicited notification frames the earbuds themselves push over the open socket
-(see `EarbudsConnection.handleFrame`), not a timer.
+No `WorkManager` job, `AlarmManager` schedule, or wake lock exists, and nothing polls: the ANC
+mode and battery `StateFlow`s only update from notification frames the earbuds push over the open
+socket (see `EarbudsConnection.handleFrame`). Without custom tap actions, nothing runs unless the
+Quick Settings tile is visible or an activity is in the foreground.
+
+With custom tap actions on, `TapActionService` is a foreground service holding the socket open. A
+boot receiver (`TapActionBootReceiver`) restarts it after a reboot or app update. It reconnects
+only when the earbuds' Bluetooth link comes up (`ACTION_ACL_CONNECTED`), trying at most three
+times, 2s, 5s, and 10s after the link event. Its ongoing notification shows battery levels and
+changes only when the shown text would. The optional "Show battery when earbuds connect" alert
+reuses the same connect event, reads the battery once, and appears at most once per five minutes.
 
 The Bluetooth RFCOMM socket is the one thing that can meaningfully cost power (an open SPP
 connection keeps the local radio out of deep sniff/park power states), so its lifetime is kept as
