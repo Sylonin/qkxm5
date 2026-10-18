@@ -1,6 +1,7 @@
-______________________________________________________________________
-
-## name: reverse-engineer-bluetooth-device-protocol description: "Use when reverse-engineering a proprietary Bluetooth (Classic RFCOMM or BLE GATT) device protocol from its official companion Android app — e.g. to discover undocumented settings, hidden commands, or telemetry events not exposed in the app's UI — especially when the device is already paired to a Linux workstation and physical live interaction with the user is possible."
+---
+name: reverse-engineer-bluetooth-device-protocol
+description: "Use to reverse-engineer a proprietary Bluetooth (RFCOMM or BLE GATT) device protocol from its Android app: hidden commands, settings, telemetry."
+---
 
 ## When to use
 

@@ -1,6 +1,6 @@
 ---
 name: android-quicksettings-tile-design
-description: "Use when designing or debugging an Android Quick Settings TileService — especially long-press/expand behavior, showing live info on the tile, or a tile that goes permanently greyed-out/unresponsive, or a tile that flickers a loading/connecting placeholder over data it already has."
+description: "Use when designing or debugging an Android Quick Settings TileService: long-press, live info, greyed-out or flickering tiles."
 ---
 
 # Android Quick Settings Tile Design
