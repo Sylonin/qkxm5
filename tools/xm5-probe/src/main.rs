@@ -1,7 +1,12 @@
-// Throwaway Linux validation probe for the Sony WF-1000XM5 "table1/system" assignable-settings
-// protocol, decoded from a live BLE/RFCOMM btsnoop capture + apktool-decompiled Sound Connect APK.
-// Live listener mode: connects once, prints every decoded Command1/Command2 frame with a
-// timestamp so gestures performed on the real earbuds can be correlated interactively.
+// Linux validation probe for the Sony WF-1000XM5/WF-1000XM6 protocol, decoded from a live
+// BLE/RFCOMM btsnoop capture + apktool-decompiled Sound Connect APK.
+// Live listener mode: connects once, enables tap telemetry, prints every decoded Command1/Command2
+// frame with a timestamp so gestures performed on the real earbuds can be correlated interactively.
+//
+// Env vars (all hex): EARBUDS_ADDR=AA:BB:.. (default: the XM5 below), SET_PRESET=paramId:byte,..,
+// GET_PARAM=[messageType:]paramId,.., SEND=[messageType:]payload,.. (raw payloads, e.g.
+// SEND=0600,6619,f003 asks for the support-function list, the XM6 NC/ASM record, and the
+// touch-sensor capability).
 
 use anyhow::{Context, Result, bail};
 use bluer::rfcomm::{Profile, Role, Stream};
@@ -16,7 +21,7 @@ const TRAILER: u8 = 0x3c;
 const ESCAPE: u8 = 0x3d;
 const ESCAPE_MASK: u8 = 0b1110_1111;
 const SONY_SERVICE_UUID: Uuid = Uuid::from_u128(0x956C7B26_D49A_4BA8_B03F_B17D393CB6E2);
-const EARBUDS_ADDR: &str = "00:11:22:33:44:66";
+const DEFAULT_EARBUDS_ADDR: &str = "00:11:22:33:44:66";
 
 fn checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |acc, b| acc.wrapping_add(*b))
@@ -137,6 +142,44 @@ async fn read_frame(stream: &mut Stream, reader: &mut FrameReader) -> Result<Fra
     }
 }
 
+/// Sends one command and handles inbound frames until its ack, returning the next sequence number
+/// (the ack carries it). Replies that follow the ack are printed by whatever reads next.
+async fn send_command(
+    stream: &mut Stream,
+    reader: &mut FrameReader,
+    start: Instant,
+    message_type: u8,
+    seq: u8,
+    payload: &[u8],
+) -> Result<u8> {
+    eprintln!("=== send messageType=0x{message_type:02x} seq={seq} payload={} ===", hex(payload));
+    stream.write_all(&build_frame(message_type, seq, payload)).await?;
+    let ack = tokio::time::timeout(Duration::from_millis(1500), async move {
+        loop {
+            let f = read_frame(stream, reader).await?;
+            handle_frame(stream, &f, start).await?;
+            if f.message_type == 0x1 {
+                return Ok::<u8, anyhow::Error>(f.seq);
+            }
+        }
+    })
+    .await;
+    match ack {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("    (no ack within 1.5s, skipping -- command likely unsupported)");
+            Ok(seq ^ 1) // guess the toggle anyway so later commands don't desync
+        }
+    }
+}
+
+/// Splits a `[messageType:]rest` entry; messageType is hex and defaults to 0xc (Command1).
+fn split_message_type(entry: &str) -> (u8, &str) {
+    let (mtype_hex, rest) = entry.split_once(':').unwrap_or(("c", entry));
+    let mtype = u8::from_str_radix(mtype_hex.trim(), 16).expect("bad messageType hex");
+    (mtype, rest.trim())
+}
+
 async fn handle_frame(stream: &mut Stream, f: &Frame, start: Instant) -> Result<()> {
     let t = start.elapsed().as_secs_f32();
     if f.message_type == 0x1 {
@@ -180,10 +223,11 @@ async fn handle_frame(stream: &mut Stream, f: &Frame, start: Instant) -> Result<
 async fn main() -> Result<()> {
     let session = Session::new().await?;
     let adapter = session.default_adapter().await?;
-    let addr: Address = EARBUDS_ADDR.parse().context("bad address")?;
+    let addr_str = std::env::var("EARBUDS_ADDR").unwrap_or_else(|_| DEFAULT_EARBUDS_ADDR.to_string());
+    let addr: Address = addr_str.parse().context("bad EARBUDS_ADDR")?;
     let device = adapter.device(addr)?;
 
-    eprintln!("connecting to {EARBUDS_ADDR}...");
+    eprintln!("connecting to {addr_str}...");
     if !device.is_connected().await.unwrap_or(false) {
         device.connect().await.context("failed to connect (classic BT). Is the case open / earbuds powered on?")?;
     }
@@ -207,68 +251,44 @@ async fn main() -> Result<()> {
     let mut reader = FrameReader::default();
     let start = Instant::now();
 
-    let init = build_frame(0xc, 0, &[0, 0]);
-    stream.write_all(&init).await?;
-    loop {
-        let f = read_frame(&mut stream, &mut reader).await?;
-        handle_frame(&mut stream, &f, start).await?;
-        if f.message_type == 0x1 {
-            break;
-        }
-    }
+    let mut seq = send_command(&mut stream, &mut reader, start, 0xc, 0, &[0, 0]).await?;
+
+    // LOG_SET_STATUS: enable the time-series operation log, without which no 0xc9 gesture
+    // records arrive (see the app's Command.EnableTapTelemetry).
+    seq = send_command(&mut stream, &mut reader, start, 0xc, seq, &[0xc4, 0x01, 0x00]).await?;
 
     // optional one-shot raw param write, e.g. SET_PRESET=03:02,20,35 (paramId:contentByte,contentByte,...)
     if let Ok(spec) = std::env::var("SET_PRESET") {
         let (param_hex, content_spec) =
             spec.split_once(':').expect("SET_PRESET=paramId:byte,byte,..., all hex");
         let param = u8::from_str_radix(param_hex, 16).expect("bad paramId hex");
-        let content: Vec<u8> = content_spec
-            .split(',')
-            .map(|b| u8::from_str_radix(b.trim(), 16).expect("bad content byte hex"))
-            .collect();
-        eprintln!("=== sending SET param 0x{param:02x} content={} ===", hex(&content));
         let mut payload = vec![0xf8, param];
-        payload.extend_from_slice(&content);
-        let set_frame = build_frame(0xc, 1, &payload);
-        stream.write_all(&set_frame).await?;
-        loop {
-            let f = read_frame(&mut stream, &mut reader).await?;
-            handle_frame(&mut stream, &f, start).await?;
-            if f.message_type == 0x1 {
-                eprintln!("=== SET acked ===");
-                break;
-            }
+        payload.extend(
+            content_spec
+                .split(',')
+                .map(|b| u8::from_str_radix(b.trim(), 16).expect("bad content byte hex")),
+        );
+        seq = send_command(&mut stream, &mut reader, start, 0xc, seq, &payload).await?;
+    }
+
+    // optional one-shot param reads, e.g. GET_PARAM=02,04,0e:05
+    if let Ok(spec) = std::env::var("GET_PARAM") {
+        for entry in spec.split(',') {
+            let (mtype, param_hex) = split_message_type(entry);
+            let param = u8::from_str_radix(param_hex, 16).expect("bad paramId hex");
+            seq = send_command(&mut stream, &mut reader, start, mtype, seq, &[0xf6, param]).await?;
         }
     }
 
-    // optional one-shot param read, e.g. GET_PARAM=02,04,0e:05 (comma-separated
-    // [messageType:]paramId, both hex; messageType defaults to 0xc/Command1)
-    if let Ok(spec) = std::env::var("GET_PARAM") {
-        let mut get_seq: u8 = 1; // first command after init always uses seq=1
+    // optional raw payloads, e.g. SEND=0600,6619,0e:0600
+    if let Ok(spec) = std::env::var("SEND") {
         for entry in spec.split(',') {
-            let (mtype_hex, param_hex) = entry.split_once(':').unwrap_or(("c", entry));
-            let mtype = u8::from_str_radix(mtype_hex.trim(), 16).expect("bad messageType hex");
-            let param = u8::from_str_radix(param_hex.trim(), 16).expect("bad paramId hex");
-            eprintln!("=== GET messageType=0x{mtype:02x} param=0x{param:02x} (seq={get_seq}) ===");
-            let get_frame = build_frame(mtype, get_seq, &[0xf6, param]);
-            stream.write_all(&get_frame).await?;
-            let ack = tokio::time::timeout(Duration::from_millis(1500), async {
-                loop {
-                    let f = read_frame(&mut stream, &mut reader).await?;
-                    handle_frame(&mut stream, &f, start).await?;
-                    if f.message_type == 0x1 {
-                        return Ok::<u8, anyhow::Error>(f.seq);
-                    }
-                }
-            })
-            .await;
-            match ack {
-                Ok(Ok(seq)) => get_seq = seq,
-                _ => {
-                    eprintln!("    (no ack within 1.5s, skipping -- param likely unsupported)");
-                    get_seq ^= 1; // guess the toggle anyway so we don't desync further params
-                }
-            }
+            let (mtype, payload_hex) = split_message_type(entry);
+            let payload: Vec<u8> = (0..payload_hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&payload_hex[i..i + 2], 16).expect("bad payload hex"))
+                .collect();
+            seq = send_command(&mut stream, &mut reader, start, mtype, seq, &payload).await?;
         }
     }
 
