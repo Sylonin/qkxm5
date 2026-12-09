@@ -1,0 +1,50 @@
+:PROPERTIES:
+:ID:       b9116dfe-7fa8-4478-9373-67e7fa4fb60a
+:END:
+#+title: WF-1000XM6 first on-device checks
+
+The app picks the XM6 noise-control record from the function list the earbuds send on connect.
+The XM6 bytes in the code come from one real capture (austin-karren/xmbuds) and the decompiled
+Sound Connect 13.4.0. The checks below cover what no source has captured yet.
+
+Before starting: pair the XM6 in Android Bluetooth settings, turn on "Debug logging" on the app's
+main screen, and keep this running on the PC: =adb logcat -s EarbudsRepository EarbudsConnection
+TapActionService=.
+
+* TODO XM5 regression checks [/]
+The connect handshake now also asks for the function list (=06 00=), and a mode change now keeps
+the ambient level and "Focus on Voice" instead of resetting them to 20 and off.
+- [ ] The XM5 still connects (logcat: =connected to WF-1000XM5, NC/ASM record DUAL=).
+- [ ] The tile still cycles all three modes on the XM5.
+- [ ] An ambient level set in Sound Connect survives a tile cycle.
+
+* TODO Phone checks [/]
+- [ ] Bluetooth name is =WF-1000XM6= and the app connects (logcat: =connected to WF-1000XM6,
+  NC/ASM record DUAL_NOISE_ADAPTATION=).
+- [ ] If an =LE_WF-1000XM6= entry also appears under paired devices, the app still connects to
+  the Classic one.
+- [ ] With the XM5 still paired and the XM6 playing audio, the app picks the XM6.
+- [ ] The tile cycles Off, Noise Cancelling, Ambient Sound and the earbuds follow.
+- [ ] Turn on Auto Ambient Sound and set a non-default ambient level in Sound Connect, then cycle
+  the tile. Both settings survive (check in Sound Connect).
+- [ ] Off then Ambient Sound keeps the ambient level (the record while off may report a different
+  level).
+- [ ] Battery shows both earbuds and the case.
+- [ ] Put one earbud in the case: the other side's "used alone" actions take over.
+- [ ] Custom tap actions: every gesture on both sides fires (logcat shows =keyLTap= style
+  names after =c4 01 00=).
+- [ ] A customized side goes silent (preset =0xff= accepted) and its default gestures are
+  emulated.
+- [ ] Turning custom actions off restores the factory presets (=0x35= left, =0x20= right).
+- [ ] Rapid 4+ taps on an uncustomized side change the volume.
+
+* TODO Probe checks from a Linux PC [/]
+Disconnect the phone first: the earbuds accept one control client at a time. Build once with
+=cd tools/xm5-probe && devenv shell -- cargo build --release=, then run
+=EARBUDS_ADDR=<XM6 address> SEND=0600,6619,6617,f003,f603,fa03 target/release/xm5-tap-probe=.
+- [ ] =07 00= list contains =6d=, =c2= and =f3= (the support-function reply).
+- [ ] =67 19= record matches what Sound Connect shows.
+- [ ] =f1 03= capability lists which presets each side accepts; compare with =0x35=, =0x20=, =0xff=.
+- [ ] =f7 03 02 <L> <R>= shows the current presets.
+- [ ] Gestures print as =TAP TELEMETRY: keyLTap= and so on for all eight.
+- [ ] Rapid taps print =opRepeatVol*= / =opVol*= records like the XM5.
