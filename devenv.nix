@@ -55,8 +55,12 @@
       yamlfmt.enable = true;
       # gradle/libs.versions.toml
       taplo.enable = true;
-      # README.md
-      mdformat.enable = true;
+      # README.md, AGENTS.md, skills; the plugin keeps SKILL.md YAML frontmatter, which plain
+      # mdformat turns into a rule and a heading
+      mdformat = {
+        enable = true;
+        plugins = ps: [ ps.mdformat-frontmatter ];
+      };
       # Android manifest/res XML
       xmllint.enable = true;
     };
