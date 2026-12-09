@@ -1,7 +1,8 @@
-# WF-1000XM5 Control
+# WF-1000X Control
 
 Android app (Kotlin + Jetpack Compose) that adds a Quick Settings tile for cycling the noise
-control mode — Off → Noise Cancelling → Ambient Sound → Off — of a connected Sony WF-1000XM5.
+control mode — Off → Noise Cancelling → Ambient Sound → Off — of a connected Sony WF-1000XM5 or
+WF-1000XM6.
 The tile's label and subtitle always show the current mode and battery levels for both earbuds;
 long-pressing it opens a bottom-sheet screen with the same info as a best-effort fallback (see
 "Quick Settings tile long-press" below for why it's a fallback, not the primary UX).
@@ -19,7 +20,7 @@ direnv allow      # or: eval "$(devenv direnvrc)" && use devenv
 This provisions the Android SDK (platform 37, build-tools 37.0.0, platform-tools), JDK 21,
 Gradle 9.5.1 (required by AGP 9.2's built-in-Kotlin support — nixpkgs' default `gradle` alias is
 still 8.x and is deliberately *not* used here, see `devenv.nix`), and the Kotlin CLI/LSP. The
-emulator, system images and NDK are disabled: this app only ever talks to real WF-1000XM5
+emulator, system images and NDK are disabled: this app only ever talks to real WF-1000XM5/XM6
 hardware over Bluetooth RFCOMM and has no native code, so none of that is needed.
 
 ```
@@ -44,7 +45,7 @@ of what's unused regardless).
 
 Before any of the commands above, pair the earbuds with the phone through the system Bluetooth
 as usual — this app never scans or pairs, it only opens an RFCOMM socket to an already-bonded
-`WF-1000XM5*` device.
+WF-1000XM5 or WF-1000XM6. If both are paired, it uses the one whose audio is connected.
 
 ## Architecture
 
@@ -100,6 +101,14 @@ Frame format, opcodes and payload layouts are taken from
 (`sony-wf1000xm5/src/{lib,command,payload,frame_parser}.rs`), which reverse-engineered them from
 Sony's own Android app. Only the ANC-set/get and battery-status commands this app needs were
 ported; the equalizer/codec/sound-pressure surface from that project was intentionally left out.
+
+The WF-1000XM6 uses a longer noise-control record than the XM5: it adds the "Auto Ambient Sound"
+switch and its sensitivity. The app asks the earbuds which functions they support when it
+connects and picks the record from the answer, the way Sony's Sound Connect app does. Changing the
+mode keeps the ambient sound level, "Focus on Voice" and Auto Ambient Sound as you set them in
+Sound Connect. Sources: a real XM6 capture from
+[austin-karren/xmbuds](https://github.com/austin-karren/xmbuds) (`knowledge/xm6-mdr-reads.md`) and
+the decompiled Sound Connect 13.4.0.
 
 ## Battery usage
 
@@ -162,6 +171,9 @@ action rather than an ambient one.
   itself. It cannot do this for Quick Attention, Quick Access, or the rapid-tap (4 or more taps)
   volume change: a silenced side reports nothing for rapid taps, and no other earbud setting keeps
   them working. The tap-actions screen marks these as off while the side is customized.
+- **WF-1000XM6 support has not been tested on the earbuds yet.** The noise-control record, the
+  battery records and the function list match a real XM6 capture. The touch-sensor gesture
+  reports and the accepted touch-sensor settings are assumed to match the XM5.
 
 ## Verification
 

@@ -95,10 +95,13 @@ enum class NativeReaction(val emulation: TapAction?) {
 
 /**
  * Per-preset gesture map. Source: Sony WF-1000XM5 Help Guide, "About the touch sensor"
- * (helpguide.sony.net/mdr/2963/v1/en/contents/TP1000781367.html). Confirmed live via `0xc9`
- * telemetry: `keyLTripleTap` is followed by `opPrev` under [AssignablePreset.PLAYBACK_CONTROL]. The
- * Quick Access double/triple-tap assignment comes from Sony's Quick Access help page and is not
- * verified live. Rapid repeated taps are handled separately by [rapidTapVolume].
+ * (helpguide.sony.net/mdr/2963/v1/en/contents/TP1000781367.html). The WF-1000XM6 Help Guide lists
+ * the same factory defaults:
+ * helpguide.sony.net/mdr/2985/v1/en/contents/F013_About_the_touch_sensor.html. Confirmed live on
+ * the XM5 via `0xc9` telemetry: `keyLTripleTap` is followed by `opPrev` under
+ * [AssignablePreset.PLAYBACK_CONTROL]. The Quick Access double/triple-tap assignment comes from
+ * Sony's Quick Access help page and is not verified live. Rapid repeated taps are handled
+ * separately by [rapidTapVolume].
  */
 fun nativeReaction(preset: AssignablePreset?, gesture: TapGesture): NativeReaction {
   val kind = gesture.kind()

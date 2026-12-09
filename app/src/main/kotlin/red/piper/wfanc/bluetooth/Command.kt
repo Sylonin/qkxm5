@@ -1,8 +1,10 @@
 package red.piper.wfanc.bluetooth
 
+private const val OPCODE_GET_SUPPORT_FUNCTION: Byte = 0x06
+private const val SUPPORT_FUNCTION_FIXED_VALUE: Byte = 0x00
 private const val OPCODE_ANC_SET: Byte = 0x68
 private const val OPCODE_ANC_STATUS_GET: Byte = 0x66
-private const val SUPPORTS_AMBIENT_SOUND_CONTROL_2: Byte = 0x17
+private const val NC_ASM_VALUE_CHANGED: Byte = 0x01
 private const val OPCODE_GET_BATTERY_STATUS: Byte = 0x22
 private const val OPCODE_ASSIGNABLE_SETTINGS_GET: Byte = 0xf6.toByte()
 private const val OPCODE_ASSIGNABLE_SETTINGS_SET: Byte = 0xf8.toByte()
@@ -47,33 +49,62 @@ sealed interface Command {
     override fun payload() = ByteArray(0)
   }
 
-  data class SetAnc(
-      val mode: AncMode,
-      val ambientVoicePassthrough: Boolean = false,
-      val ambientLevel: Int = 20,
-  ) : Command {
+  /**
+   * Asks which table1 functions the model supports; answered by [Payload.SupportedFunctions]. Sound
+   * Connect 13.4.0 builds it as `[CONNECT_GET_SUPPORT_FUNCTION (0x06),
+   * ConnectInquiredType.FIXED_VALUE (0x00)]` (`v2.table1.Command`, `tm0.l`).
+   */
+  data object GetSupportFunctions : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() = byteArrayOf(OPCODE_GET_SUPPORT_FUNCTION, SUPPORT_FUNCTION_FIXED_VALUE)
+  }
+
+  /**
+   * Writes a whole NC/ASM record of [type]. [NcAsmType.DUAL] layout from
+   * usering-around/sony-wf1000xm5-controller (`command.rs`), confirmed by Sound Connect 13.4.0's
+   * `fn0.f`; [NcAsmType.DUAL_NOISE_ADAPTATION] appends noise adaptation on/off and its sensitivity,
+   * per Sound Connect's `dn0.d1` builder and `fn0.g.g`. The mode byte is `0x00` while off, matching
+   * what the earbuds report.
+   */
+  data class SetAnc(val type: NcAsmType, val settings: NcAsmSettings) : Command {
     init {
-      require(ambientLevel in 0..20) { "ambientLevel must be within 0..20, was $ambientLevel" }
+      require(settings.ambientLevel in 0..20) {
+        "ambientLevel must be within 0..20, was ${settings.ambientLevel}"
+      }
     }
 
     override val messageType = MessageType.COMMAND1
 
-    override fun payload() =
-        byteArrayOf(
-            OPCODE_ANC_SET,
-            SUPPORTS_AMBIENT_SOUND_CONTROL_2,
-            1, // "dragging ambient slider" flag: always false, this app only sends discrete modes
-            if (mode == AncMode.OFF) 0 else 1,
-            if (mode == AncMode.AMBIENT_SOUND) 1 else 0,
-            if (ambientVoicePassthrough) 1 else 0,
-            ambientLevel.toByte(),
-        )
+    override fun payload(): ByteArray {
+      val dual =
+          byteArrayOf(
+              OPCODE_ANC_SET,
+              type.byteValue,
+              // ValueChangeStatus.CHANGED; UNDER_CHANGING (0x00) is for a slider still being
+              // dragged
+              NC_ASM_VALUE_CHANGED,
+              if (settings.mode == AncMode.OFF) 0 else 1,
+              if (settings.mode == AncMode.AMBIENT_SOUND) 1 else 0,
+              if (settings.focusOnVoice) 1 else 0,
+              settings.ambientLevel.toByte(),
+          )
+      return when (type) {
+        NcAsmType.DUAL -> dual
+        NcAsmType.DUAL_NOISE_ADAPTATION ->
+            dual +
+                byteArrayOf(
+                    if (settings.noiseAdaptive) 1 else 0,
+                    settings.noiseAdaptiveSensitivity.byteValue,
+                )
+      }
+    }
   }
 
-  data object GetAncStatus : Command {
+  data class GetAncStatus(val type: NcAsmType) : Command {
     override val messageType = MessageType.COMMAND1
 
-    override fun payload() = byteArrayOf(OPCODE_ANC_STATUS_GET, SUPPORTS_AMBIENT_SOUND_CONTROL_2)
+    override fun payload() = byteArrayOf(OPCODE_ANC_STATUS_GET, type.byteValue)
   }
 
   data class GetBatteryStatus(val batteryType: BatteryType) : Command {

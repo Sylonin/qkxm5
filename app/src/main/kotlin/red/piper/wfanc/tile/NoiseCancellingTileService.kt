@@ -24,11 +24,11 @@ import red.piper.wfanc.bluetooth.next
 import red.piper.wfanc.ui.MainActivity
 
 /**
- * Quick Settings tile that cycles the WF-1000XM5's noise control mode on tap: Off -> Noise
- * Cancelling -> Ambient Sound -> Off. The current mode and battery levels are shown directly on the
- * tile (label + subtitle) rather than gated behind a gesture, because `TileService` has no
- * long-press callback at all: long-pressing a third-party tile is a platform-level gesture routed
- * entirely by SystemUI, either to the app's "App info" screen or, if declared, to an activity via
+ * Quick Settings tile that cycles the earbuds' noise control mode on tap: Off -> Noise Cancelling
+ * -> Ambient Sound -> Off. The current mode and battery levels are shown directly on the tile
+ * (label + subtitle) rather than gated behind a gesture, because `TileService` has no long-press
+ * callback at all: long-pressing a third-party tile is a platform-level gesture routed entirely by
+ * SystemUI, either to the app's "App info" screen or, if declared, to an activity via
  * `ACTION_QS_TILE_PREFERENCES` — and that routing is inconsistent for tiles in the collapsed "QQS"
  * row. [red.piper.wfanc.ui.BatteryInfoActivity] still declares that intent filter as a best-effort
  * fallback for devices where it works, but it is not this app's primary way of surfacing battery

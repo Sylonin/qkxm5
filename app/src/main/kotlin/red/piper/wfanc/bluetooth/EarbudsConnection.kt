@@ -21,7 +21,7 @@ import red.piper.wfanc.DebugLog
 private const val TAG = "EarbudsConnection"
 
 /**
- * Owns one connected [BluetoothSocket] to a WF-1000XM5 and speaks Sony's frame protocol (see
+ * Owns one connected [BluetoothSocket] to a supported model and speaks Sony's frame protocol (see
  * [Framing.kt][encodeFrame]) over it.
  *
  * The protocol is strictly ping-pong per direction: every command this class sends must be

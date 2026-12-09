@@ -44,6 +44,7 @@ import red.piper.wfanc.bluetooth.ConnectionState
 import red.piper.wfanc.bluetooth.EarbudsBatteryState
 import red.piper.wfanc.bluetooth.EarbudsRepository
 import red.piper.wfanc.bluetooth.TapGesture
+import red.piper.wfanc.bluetooth.isSupportedEarbuds
 import red.piper.wfanc.ui.MainActivity
 
 private const val TAG = "TapActionService"
@@ -108,7 +109,7 @@ class TapActionService : Service() {
                   BluetoothDevice.EXTRA_DEVICE,
                   BluetoothDevice::class.java,
               )
-          if (device?.name?.contains("WF-1000XM5") != true) return
+          if (device?.isSupportedEarbuds() != true) return
           reconnectJob?.cancel()
           reconnectJob = serviceScope.launch { reconnectAfterLinkUp() }
         }

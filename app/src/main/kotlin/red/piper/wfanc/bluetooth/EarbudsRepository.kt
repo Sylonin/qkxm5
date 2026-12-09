@@ -1,12 +1,16 @@
 package red.piper.wfanc.bluetooth
 
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.util.Log
 import java.io.IOException
 import java.util.UUID
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -21,19 +25,24 @@ import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import red.piper.wfanc.DebugLog
 
-/** The Sony SPP service UUID the WF-1000XM5 advertises for its companion-app control channel. */
+/**
+ * The Sony SPP service UUID the supported models advertise for the companion-app control channel.
+ */
 private val SONY_HEADPHONES_SERVICE_UUID: UUID =
     UUID.fromString("956c7b26-d49a-4ba8-b03f-b17d393cb6e2")
 
 private const val TAG = "EarbudsRepository"
 private const val IDLE_DISCONNECT_DELAY_MS = 20_000L
 private const val HANDSHAKE_TIMEOUT_MS = 8_000L
+private const val PROFILE_PROXY_TIMEOUT_MS = 2_000L
 
 /**
  * How long to hold off retrying a connection after it fails. Without this, every time the user
@@ -76,17 +85,17 @@ data class EarbudsBatteryState(
 }
 
 /**
- * Application-scoped gateway to a paired WF-1000XM5. Callers [acquire] a lease while they need a
- * live connection (the quick settings tile while listening, a UI screen while visible) and
- * [release] it afterwards; the Bluetooth socket is torn down after a short idle grace period once
- * nothing holds a lease, and is (re)established lazily the next time a command is sent.
+ * Application-scoped gateway to a paired WF-1000XM5 or WF-1000XM6. Callers [acquire] a lease while
+ * they need a live connection (the quick settings tile while listening, a UI screen while visible)
+ * and [release] it afterwards; the Bluetooth socket is torn down after a short idle grace period
+ * once nothing holds a lease, and is (re)established lazily the next time a command is sent.
  */
 class EarbudsRepository(private val appContext: Context) {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val connectionMutex = Mutex()
   private val leaseLock = Any()
 
-  private var connection: EarbudsConnection? = null
+  private var session: Session? = null
   private var idleDisconnectJob: Job? = null
   private var leaseCount = 0
 
@@ -135,8 +144,8 @@ class EarbudsRepository(private val appContext: Context) {
         idleDisconnectJob = scope.launch {
           delay(IDLE_DISCONNECT_DELAY_MS)
           connectionMutex.withLock {
-            connection?.close()
-            connection = null
+            session?.connection?.close()
+            session = null
             _connectionState.value = ConnectionState.Disconnected
           }
         }
@@ -156,26 +165,35 @@ class EarbudsRepository(private val appContext: Context) {
 
   /**
    * Sets the ANC mode; always attempts a connection even during the failure cooldown, since this
-   * only runs off an explicit tap rather than an ambient/repeated trigger.
+   * only runs off an explicit tap rather than an ambient/repeated trigger. The earbuds replace the
+   * whole NC/ASM record, so the other fields (ambient level, focus on voice, the XM6's Auto Ambient
+   * Sound) are resent as last reported, reading them first if nothing has been reported yet.
    */
   suspend fun setAncMode(mode: AncMode) =
       withContext(Dispatchers.IO) {
-        val conn = ensureConnected(force = true)
-        conn.send(Command.SetAnc(mode = mode))
+        val session = ensureConnected(force = true)
+        val current =
+            session.ncAsmSettings
+                ?: session.connection
+                    .request<Payload.AncStatus>(Command.GetAncStatus(session.ncAsmType)) {
+                      it.type == session.ncAsmType
+                    }
+                    .settings
+        session.connection.send(Command.SetAnc(session.ncAsmType, current.copy(mode = mode)))
         _ancMode.value = mode // optimistic; reconciled once the status confirmation below arrives
-        runCatching { conn.send(Command.GetAncStatus) }
+        runCatching { session.connection.send(Command.GetAncStatus(session.ncAsmType)) }
             .onFailure { Log.w(TAG, "failed to confirm ANC status after set", it) }
       }
 
   suspend fun refreshAncStatus() =
       withContext(Dispatchers.IO) {
-        val conn = ensureConnected()
-        conn.send(Command.GetAncStatus)
+        val session = ensureConnected()
+        session.connection.send(Command.GetAncStatus(session.ncAsmType))
       }
 
   suspend fun refreshBatteryStatus() =
       withContext(Dispatchers.IO) {
-        val conn = ensureConnected()
+        val conn = ensureConnected().connection
         conn.send(Command.GetBatteryStatus(BatteryType.HEADPHONES))
         conn.send(Command.GetBatteryStatus(BatteryType.CASE))
       }
@@ -186,8 +204,9 @@ class EarbudsRepository(private val appContext: Context) {
    */
   suspend fun refreshAll() =
       withContext(Dispatchers.IO) {
-        val conn = ensureConnected()
-        conn.send(Command.GetAncStatus)
+        val session = ensureConnected()
+        val conn = session.connection
+        conn.send(Command.GetAncStatus(session.ncAsmType))
         conn.send(Command.GetBatteryStatus(BatteryType.HEADPHONES))
         conn.send(Command.GetBatteryStatus(BatteryType.CASE))
       }
@@ -198,95 +217,94 @@ class EarbudsRepository(private val appContext: Context) {
   }
 
   /**
-   * Reads the combined left/right preset record, sending [Command.GetAssignablePresets] and waiting
-   * for the matching [Payload.AssignablePresetsStatus] on [EarbudsConnection.payloads].
-   * [onSubscription] sends the request only once a collector is attached, so the response can't
-   * arrive and be dropped before we start listening for it.
-   */
-  private suspend fun awaitAssignablePresetsStatus(
-      conn: EarbudsConnection
-  ): Payload.AssignablePresetsStatus =
-      withTimeout(HANDSHAKE_TIMEOUT_MS) {
-        conn.payloads
-            .onSubscription { conn.send(Command.GetAssignablePresets) }
-            .filterIsInstance<Payload.AssignablePresetsStatus>()
-            .first()
-      }
-
-  /**
    * Writes both sides' touch-sensor presets. Both sides share one wire record
    * ([Command.SetAssignablePresets]), so callers must pass both intended values; the only caller,
    * `syncEarbudPresets`, reads the live record first via [refreshAssignablePresets].
    */
   suspend fun setAssignablePresets(left: AssignablePreset, right: AssignablePreset) =
       withContext(Dispatchers.IO) {
-        val conn = ensureConnected(force = true)
-        conn.send(Command.SetAssignablePresets(left, right))
+        ensureConnected(force = true).connection.send(Command.SetAssignablePresets(left, right))
         _leftPreset.value = left
         _rightPreset.value = right
       }
 
   suspend fun refreshAssignablePresets(force: Boolean = false) =
       withContext(Dispatchers.IO) {
-        val conn = ensureConnected(force)
-        val status = awaitAssignablePresetsStatus(conn)
+        val status =
+            ensureConnected(force)
+                .connection
+                .request<Payload.AssignablePresetsStatus>(Command.GetAssignablePresets)
         _leftPreset.value = status.left
         _rightPreset.value = status.right
       }
 
+  /**
+   * Sends [command] and waits for the first reply of type [T] that [accept] takes. [onSubscription]
+   * sends the request only once a collector is attached, so the reply can't arrive and be dropped
+   * before we start listening for it.
+   */
+  private suspend inline fun <reified T : Payload> EarbudsConnection.request(
+      command: Command,
+      crossinline accept: (T) -> Boolean = { true },
+  ): T =
+      withTimeout(HANDSHAKE_TIMEOUT_MS) {
+        payloads.onSubscription { send(command) }.filterIsInstance<T>().first { accept(it) }
+      }
+
   @Suppress("MissingPermission") // gated on hasBluetoothConnectPermission() below
-  private suspend fun ensureConnected(force: Boolean = false): EarbudsConnection =
-      connectionMutex.withLock {
-        val existing = connection
-        if (existing != null && !existing.closed.isCompleted) {
-          return@withLock existing
-        }
+  private suspend fun ensureConnected(force: Boolean = false): Session = connectionMutex.withLock {
+    val existing = session
+    if (existing != null && !existing.connection.closed.isCompleted) {
+      return@withLock existing
+    }
 
-        if (!force) {
-          val sinceFailure = System.currentTimeMillis() - lastConnectFailureAtMs
-          if (lastConnectFailureAtMs != 0L && sinceFailure < CONNECT_FAILURE_COOLDOWN_MS) {
-            throw IOException("recent connection attempt failed; backing off")
-          }
-        }
+    if (!force) {
+      val sinceFailure = System.currentTimeMillis() - lastConnectFailureAtMs
+      if (lastConnectFailureAtMs != 0L && sinceFailure < CONNECT_FAILURE_COOLDOWN_MS) {
+        throw IOException("recent connection attempt failed; backing off")
+      }
+    }
 
-        if (!appContext.hasBluetoothConnectPermission()) {
-          _connectionState.value = ConnectionState.Failed("Bluetooth permission not granted")
-          throw IOException("BLUETOOTH_CONNECT permission not granted")
-        }
+    if (!appContext.hasBluetoothConnectPermission()) {
+      _connectionState.value = ConnectionState.Failed("Bluetooth permission not granted")
+      throw IOException("BLUETOOTH_CONNECT permission not granted")
+    }
 
-        _connectionState.value = ConnectionState.Connecting
-        val device =
-            findPairedEarbuds()
-                ?: run {
-                  val reason = "WF-1000XM5 isn't paired in Bluetooth settings"
-                  _connectionState.value = ConnectionState.Failed(reason)
-                  lastConnectFailureAtMs = System.currentTimeMillis()
-                  throw IOException(reason)
-                }
-
-        val newConnection =
-            try {
-              val socket =
-                  withContext(Dispatchers.IO) {
-                    device.createRfcommSocketToServiceRecord(SONY_HEADPHONES_SERVICE_UUID).also {
-                      it.connect()
-                    }
-                  }
-              EarbudsConnection(socket)
-            } catch (e: IOException) {
-              _connectionState.value =
-                  ConnectionState.Failed(e.message ?: "couldn't open Bluetooth socket")
+    _connectionState.value = ConnectionState.Connecting
+    val device =
+        findPairedEarbuds()
+            ?: run {
+              val reason =
+                  "No ${SUPPORTED_MODEL_NAMES.joinToString(" or ")} is paired in Bluetooth settings"
+              _connectionState.value = ConnectionState.Failed(reason)
               lastConnectFailureAtMs = System.currentTimeMillis()
-              throw e
+              throw IOException(reason)
             }
 
-        val payloadsJob = scope.launch { collectPayloads(newConnection) }
-        watchForDisconnect(newConnection, payloadsJob)
+    val newConnection =
+        try {
+          val socket =
+              withContext(Dispatchers.IO) {
+                device.createRfcommSocketToServiceRecord(SONY_HEADPHONES_SERVICE_UUID).also {
+                  it.connect()
+                }
+              }
+          EarbudsConnection(socket)
+        } catch (e: IOException) {
+          _connectionState.value =
+              ConnectionState.Failed(e.message ?: "couldn't open Bluetooth socket")
+          lastConnectFailureAtMs = System.currentTimeMillis()
+          throw e
+        }
 
+    val ncAsmType =
         try {
           withTimeout(HANDSHAKE_TIMEOUT_MS) {
             newConnection.send(Command.Init)
+            val functions =
+                newConnection.request<Payload.SupportedFunctions>(Command.GetSupportFunctions)
             newConnection.send(Command.EnableTapTelemetry)
+            NcAsmType.fromSupportedFunctions(functions.functionTypes)
           }
         } catch (e: Exception) {
           newConnection.close()
@@ -294,21 +312,29 @@ class EarbudsRepository(private val appContext: Context) {
           lastConnectFailureAtMs = System.currentTimeMillis()
           throw e
         }
+    Log.i(TAG, "connected to ${device.name}, NC/ASM record $ncAsmType")
 
-        connection = newConnection
-        lastConnectFailureAtMs = 0L
-        _connectionState.value = ConnectionState.Connected
-        newConnection
-      }
+    val newSession = Session(newConnection, ncAsmType)
+    // UNDISPATCHED subscribes before launch returns, so no reply to a caller's next command is
+    // lost; frames the earbuds pushed during the handshake aren't needed.
+    val payloadsJob =
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { collectPayloads(newSession) }
+    watchForDisconnect(newSession, payloadsJob)
 
-  private fun watchForDisconnect(target: EarbudsConnection, payloadsJob: Job) {
+    session = newSession
+    lastConnectFailureAtMs = 0L
+    _connectionState.value = ConnectionState.Connected
+    newSession
+  }
+
+  private fun watchForDisconnect(target: Session, payloadsJob: Job) {
     scope.launch {
-      val cause = target.closed.await()
+      val cause = target.connection.closed.await()
       payloadsJob.cancel() // the SharedFlow this collects never completes on its own; without
       // this every reconnect leaks a coroutine parked on a dead connection forever.
       connectionMutex.withLock {
-        if (connection === target) {
-          connection = null
+        if (session === target) {
+          session = null
           _connectionState.value =
               if (cause == null) {
                 ConnectionState.Disconnected
@@ -323,17 +349,22 @@ class EarbudsRepository(private val appContext: Context) {
     }
   }
 
-  private suspend fun collectPayloads(conn: EarbudsConnection) {
-    conn.payloads.collect { payload ->
+  private suspend fun collectPayloads(session: Session) {
+    session.connection.payloads.collect { payload ->
       DebugLog.d(TAG) { "payload received: $payload" }
       when (payload) {
-        is Payload.AncStatus -> _ancMode.value = payload.mode
+        is Payload.AncStatus ->
+            if (payload.type == session.ncAsmType) {
+              session.ncAsmSettings = payload.settings
+              _ancMode.value = payload.settings.mode
+            }
         is Payload.BatteryLevel -> updateBattery(payload.info)
         is Payload.TapTriggered -> _tapEvents.emit(payload.gesture)
         is Payload.AssignablePresetsStatus -> {
           _leftPreset.value = payload.left
           _rightPreset.value = payload.right
         }
+        is Payload.SupportedFunctions,
         Payload.InitReply -> Unit
       }
     }
@@ -348,10 +379,51 @@ class EarbudsRepository(private val appContext: Context) {
     if (info is EarbudsBattery.Buds) _batteryReports.tryEmit(_battery.value)
   }
 
+  /**
+   * The bonded supported earbuds to connect to. With more than one bonded (an older pair kept after
+   * upgrading), prefers the one with an audio link up, since only a connected pair can answer;
+   * asking the wrong one first would cost a paging timeout and a [ConnectionState.Failed].
+   */
   @Suppress("MissingPermission") // gated on hasBluetoothConnectPermission() by the only caller
-  private fun findPairedEarbuds(): BluetoothDevice? {
+  private suspend fun findPairedEarbuds(): BluetoothDevice? {
     val adapter = appContext.getSystemService(BluetoothManager::class.java)?.adapter ?: return null
     if (!adapter.isEnabled) return null
-    return adapter.bondedDevices?.firstOrNull { it.name?.contains("WF-1000XM5") == true }
+    val candidates = adapter.bondedDevices.orEmpty().filter { it.isSupportedEarbuds() }
+    if (candidates.size <= 1) return candidates.firstOrNull()
+    val linked =
+        connectedDevices(adapter, BluetoothProfile.A2DP) +
+            connectedDevices(adapter, BluetoothProfile.HEADSET)
+    return candidates.firstOrNull { it in linked } ?: candidates.first()
+  }
+
+  /** Devices connected on [profile]; empty if the profile service doesn't answer in time. */
+  @Suppress("MissingPermission") // gated on hasBluetoothConnectPermission() by the only caller
+  private suspend fun connectedDevices(
+      adapter: BluetoothAdapter,
+      profile: Int,
+  ): List<BluetoothDevice> =
+      withTimeoutOrNull(PROFILE_PROXY_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+              val listener =
+                  object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                      val devices = proxy.connectedDevices
+                      adapter.closeProfileProxy(profile, proxy)
+                      cont.resume(devices) // ignored if the timeout already cancelled us
+                    }
+
+                    override fun onServiceDisconnected(profile: Int) = Unit
+                  }
+              if (!adapter.getProfileProxy(appContext, listener, profile)) cont.resume(emptyList())
+            }
+          }
+          .orEmpty()
+
+  /** One open control channel and the NC/ASM record its handshake chose for the connected model. */
+  private class Session(val connection: EarbudsConnection, val ncAsmType: NcAsmType) {
+    /**
+     * The model's NC/ASM record as last reported on this channel; [setAncMode] resends its fields.
+     */
+    @Volatile var ncAsmSettings: NcAsmSettings? = null
   }
 }

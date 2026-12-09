@@ -35,17 +35,17 @@ class CommandTest {
 
   @Test
   fun `buildCommand uses the outbound sequence counter for non-Ack commands`() {
-    val frame = decode(buildCommand(Command.GetAncStatus, seqNumber = 7))
+    val frame = decode(buildCommand(Command.GetAncStatus(NcAsmType.DUAL), seqNumber = 7))
     assertEquals(7, frame.seqNum)
   }
 
   @Test
   fun `SetAnc rejects an ambient level outside 0 to 20`() {
     assertThrows(IllegalArgumentException::class.java) {
-      Command.SetAnc(mode = AncMode.OFF, ambientLevel = 21)
+      Command.SetAnc(NcAsmType.DUAL, NcAsmSettings(AncMode.OFF, ambientLevel = 21))
     }
     assertThrows(IllegalArgumentException::class.java) {
-      Command.SetAnc(mode = AncMode.OFF, ambientLevel = -1)
+      Command.SetAnc(NcAsmType.DUAL, NcAsmSettings(AncMode.OFF, ambientLevel = -1))
     }
   }
 
@@ -53,38 +53,82 @@ class CommandTest {
   fun `SetAnc payload encodes off, noise cancelling and ambient sound distinctly`() {
     assertArrayEquals(
         byteArrayOf(0x68, 0x17, 1, 0, 0, 0, 20),
-        Command.SetAnc(mode = AncMode.OFF).payload(),
+        Command.SetAnc(NcAsmType.DUAL, NcAsmSettings(AncMode.OFF)).payload(),
     )
     assertArrayEquals(
         byteArrayOf(0x68, 0x17, 1, 1, 0, 0, 20),
-        Command.SetAnc(mode = AncMode.NOISE_CANCELLING).payload(),
+        Command.SetAnc(NcAsmType.DUAL, NcAsmSettings(AncMode.NOISE_CANCELLING)).payload(),
     )
     assertArrayEquals(
         byteArrayOf(0x68, 0x17, 1, 1, 1, 0, 20),
-        Command.SetAnc(mode = AncMode.AMBIENT_SOUND).payload(),
+        Command.SetAnc(NcAsmType.DUAL, NcAsmSettings(AncMode.AMBIENT_SOUND)).payload(),
     )
   }
 
   @Test
-  fun `SetAnc payload encodes the voice-passthrough flag and ambient level`() {
-    val payload =
-        Command.SetAnc(
-                mode = AncMode.AMBIENT_SOUND,
-                ambientVoicePassthrough = true,
-                ambientLevel = 12,
-            )
-            .payload()
-    assertArrayEquals(byteArrayOf(0x68, 0x17, 1, 1, 1, 1, 12), payload)
+  fun `SetAnc payload encodes focus on voice and the ambient level`() {
+    val settings = NcAsmSettings(AncMode.AMBIENT_SOUND, focusOnVoice = true, ambientLevel = 12)
+    assertArrayEquals(
+        byteArrayOf(0x68, 0x17, 1, 1, 1, 1, 12),
+        Command.SetAnc(NcAsmType.DUAL, settings).payload(),
+    )
   }
 
   @Test
-  fun `GetAncStatus and GetBatteryStatus payloads carry only their opcode and selector`() {
-    assertArrayEquals(byteArrayOf(0x66, 0x17), Command.GetAncStatus.payload())
+  fun `SetAnc noise-adaptation record appends Auto Ambient Sound and its sensitivity`() {
+    assertArrayEquals(
+        byteArrayOf(0x68, 0x19, 1, 1, 1, 0, 20, 1, 0),
+        Command.SetAnc(
+                NcAsmType.DUAL_NOISE_ADAPTATION,
+                NcAsmSettings(AncMode.AMBIENT_SOUND, noiseAdaptive = true),
+            )
+            .payload(),
+    )
+    assertArrayEquals(
+        byteArrayOf(0x68, 0x19, 1, 0, 0, 1, 7, 0, 2),
+        Command.SetAnc(
+                NcAsmType.DUAL_NOISE_ADAPTATION,
+                NcAsmSettings(
+                    AncMode.OFF,
+                    focusOnVoice = true,
+                    ambientLevel = 7,
+                    noiseAdaptiveSensitivity = NoiseAdaptiveSensitivity.LOW,
+                ),
+            )
+            .payload(),
+    )
+  }
+
+  @Test
+  fun `a mode change built from a reported XM6 record keeps every other field`() {
+    // A real WF-1000XM6's answer to 66 19 (austin-karren/xmbuds, knowledge/xm6-mdr-reads.md).
+    val reported =
+        parsePayload(
+            MessageType.COMMAND1,
+            byteArrayOf(0x67, 0x19, 1, 1, 1, 0, 20, 1, 0),
+        )
+            as Payload.AncStatus
+    val set = Command.SetAnc(reported.type, reported.settings.copy(mode = AncMode.NOISE_CANCELLING))
+    assertArrayEquals(byteArrayOf(0x68, 0x19, 1, 1, 0, 0, 20, 1, 0), set.payload())
+  }
+
+  @Test
+  fun `GetAncStatus asks for the given record and GetBatteryStatus for the given battery`() {
+    assertArrayEquals(byteArrayOf(0x66, 0x17), Command.GetAncStatus(NcAsmType.DUAL).payload())
+    assertArrayEquals(
+        byteArrayOf(0x66, 0x19),
+        Command.GetAncStatus(NcAsmType.DUAL_NOISE_ADAPTATION).payload(),
+    )
     assertArrayEquals(
         byteArrayOf(0x22, 0x1),
         Command.GetBatteryStatus(BatteryType.HEADPHONES).payload(),
     )
     assertArrayEquals(byteArrayOf(0x22, 0xa), Command.GetBatteryStatus(BatteryType.CASE).payload())
+  }
+
+  @Test
+  fun `GetSupportFunctions asks for the fixed-value function list`() {
+    assertArrayEquals(byteArrayOf(0x06, 0x00), Command.GetSupportFunctions.payload())
   }
 
   @Test

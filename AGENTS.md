@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-Android app (Kotlin + Jetpack Compose, package `red.piper.wfanc`) controlling a Sony WF-1000XM5
+Android app (Kotlin + Jetpack Compose, package `red.piper.wfanc`) controlling a Sony WF-1000XM5 or WF-1000XM6
 over Bluetooth Classic RFCOMM: a Quick Settings tile for noise-control mode, and custom
 per-gesture touch-sensor actions (media keys, volume, noise-control switch, voice assistant, or
 launch any app on tap/double-tap/triple-tap/hold, per earbud).
@@ -9,7 +9,7 @@ design); this file is the agent-facing map plus the wire protocol.
 
 ## Project Overview
 
-- Talks only to an already-bonded `WF-1000XM5*` device over an RFCOMM SPP socket — never scans or
+- Talks only to an already-bonded WF-1000XM5 or WF-1000XM6 (`SupportedEarbuds.kt`) over an RFCOMM SPP socket — never scans or
   pairs. No emulator/NDK usage: this app has no native code and the emulator can't do real
   Bluetooth Classic.
 - Two independently useful features share one Bluetooth transport (`EarbudsRepository`):
@@ -38,6 +38,8 @@ red.piper.wfanc/
 │   ├── Command.kt                     outbound Command sealed interface + opcodes; buildCommand()
 │   ├── Payload.kt                     inbound Payload sealed interface; parsePayload() dispatch
 │   ├── AncMode.kt / BatteryType.kt    ANC + battery wire enums
+│   ├── NcAsmType.kt                   per-model NC/ASM record (0x17 XM5, 0x19 XM6) + NcAsmSettings
+│   ├── SupportedEarbuds.kt            supported model names; bonded-device matcher (skips LE-only LE_<model>)
 │   ├── TapGesture.kt                  8 touch-sensor gesture wire names (keyLTap, keyRHold, ...)
 │   ├── AssignablePreset.kt            touch-sensor preset wire enum (32 values, only 3 in Sony's UI)
 │   ├── BluetoothPermissions.kt        Context.hasBluetoothConnectPermission() extension
@@ -134,6 +136,20 @@ about a second of the lid closing (confirmed live, so there is no polling). `Tap
 resyncs presets whenever `aloneSide()` changes; `SetAssignablePresets` is accepted while the
 other earbud is out.
 
+**Model support.** The XM5 and XM6 share every record this app uses except the NC/ASM one. The
+handshake is `Init` → `GetSupportFunctions` (`06 00` → `07 00 n (fn, prio)×n`) →
+`EnableTapTelemetry`, and `NcAsmType.fromSupportedFunctions` picks the record from the declared
+function types, as Sound Connect 13.4.0 does (`hv.e`): `0x6b` → `0x17` (XM5, 7 bytes), `0x6d` →
+`0x19` (XM6, 9 bytes, adds Auto Ambient Sound on/off and its sensitivity). The record type lives
+on the repository's per-connection `Session`; never hardcode it, since the XM6 answers `66 17`
+with an all-zero record that reads as "off". A set replaces the whole record, so `setAncMode`
+resends the last reported fields with only the mode changed. The XM6 facts come from a real XM6
+capture (austin-karren/xmbuds `knowledge/xm6-mdr-reads.md`: function list, `67 19`, both battery
+records) and the decompiled Sound Connect 13.4.0 (`fn0.f`/`fn0.g` validators, `dn0.d1` builder).
+Not yet confirmed on an XM6: the `0xc9` gesture names, which preset bytes `f8 03` accepts, and the
+rapid-tap volume records. When several supported models are bonded, `findPairedEarbuds` prefers
+the one with an A2DP or HFP link up.
+
 ## Key Directories
 
 - `app/src/main/kotlin/red/piper/wfanc/` — all production Kotlin, structure above.
@@ -143,7 +159,8 @@ other earbud is out.
   mipmaps, consistent with minSdk 31). No `res/xml/` — the tile is registered purely via the
   manifest `<service>` entry, no supplementary tile-preferences resource.
 - `app/src/test/kotlin/red/piper/wfanc/bluetooth/` — JVM unit tests: `FramingTest.kt`,
-  `CommandTest.kt`, `PayloadTest.kt`, `AncModeTest.kt`. No test coverage exists outside
+  `CommandTest.kt`, `PayloadTest.kt`, `AncModeTest.kt`, `NcAsmTypeTest.kt`,
+  `SupportedEarbudsTest.kt`. No test coverage exists outside
   `bluetooth/` (no UI/Compose tests, no instrumented tests — this app has no emulator to run them
   against anyway).
 - `tools/xm5-probe/` — standalone Rust CLI (own `devenv.nix`, `Cargo.toml`; `bluer` + `tokio`), not
@@ -195,7 +212,8 @@ before using the other.
   `EarbudsRepository.kt` — change both call sites' comments if you retune either.
   - **Compact write-then-verify.** `setAncMode`/preset writes update the relevant `StateFlow`
     optimistically on send, then reconcile from the earbuds' own confirmation frame — don't add a
-    blocking round-trip before updating UI state.
+    blocking round-trip before updating UI state. The one exception: the first `setAncMode` on a
+    connection reads the NC/ASM record before writing it, since the write must carry its fields.
 - **Sealed interfaces for wire types, not enums-with-payload.** `Command` (outbound) and `Payload`
   (inbound) are `sealed interface` with `data object`/`data class` variants per shape; `AncMode`,
   `BatteryType`, `TapGesture`, `AssignablePreset` are plain enums with a `byteValue`/`wireName`

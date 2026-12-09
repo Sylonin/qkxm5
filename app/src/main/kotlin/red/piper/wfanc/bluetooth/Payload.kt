@@ -1,6 +1,8 @@
 package red.piper.wfanc.bluetooth
 
 private const val PAYLOAD_INIT_REPLY = 0x1
+private const val PAYLOAD_SUPPORT_FUNCTION_RET = 0x07
+private const val SUPPORT_FUNCTION_FIXED_VALUE: Byte = 0x00
 private const val PAYLOAD_BATTERY_LEVEL = 0x23
 private const val PAYLOAD_BATTERY_LEVEL_NOTIFY = 0x25
 private const val PAYLOAD_ANC_STATUS = 0x67
@@ -25,8 +27,19 @@ sealed interface Payload {
 
   data class BatteryLevel(val info: EarbudsBattery) : Payload
 
-  data class AncStatus(val mode: AncMode, val voicePassthrough: Boolean, val ambientLevel: Int) :
-      Payload
+  /**
+   * The table1 function types the model declared, in reply to [Command.GetSupportFunctions]. Wire
+   * layout `[0x07, 0x00, count, (functionType, priority) x count]`, exactly `3 + 2 * count` bytes,
+   * per Sound Connect 13.4.0's `tm0.l` validator; priorities are dropped since nothing here uses
+   * them.
+   */
+  data class SupportedFunctions(val functionTypes: Set<Byte>) : Payload
+
+  /**
+   * One NC/ASM record of [type]. The earbuds answer for any [NcAsmType] they are asked about, even
+   * one they don't use, so consumers must ignore records of a type other than the model's own.
+   */
+  data class AncStatus(val type: NcAsmType, val settings: NcAsmSettings) : Payload
 
   /**
    * A physical touch-sensor gesture was just detected, per the earbuds' own telemetry (dataType
@@ -48,6 +61,7 @@ fun parsePayload(messageType: MessageType, bytes: ByteArray): Payload? {
   if (messageType != MessageType.COMMAND1 || bytes.isEmpty()) return null
   return when (bytes[0].toInt() and 0xff) {
     PAYLOAD_INIT_REPLY -> Payload.InitReply
+    PAYLOAD_SUPPORT_FUNCTION_RET -> parseSupportedFunctions(bytes)
     PAYLOAD_BATTERY_LEVEL,
     PAYLOAD_BATTERY_LEVEL_NOTIFY -> parseBatteryLevel(bytes)
     PAYLOAD_ANC_STATUS,
@@ -70,20 +84,56 @@ private fun parseBatteryLevel(bytes: ByteArray): Payload.BatteryLevel? {
   return Payload.BatteryLevel(info)
 }
 
+private fun parseSupportedFunctions(bytes: ByteArray): Payload.SupportedFunctions? {
+  if (bytes.size < 3 || bytes[1] != SUPPORT_FUNCTION_FIXED_VALUE) return null
+  val count = bytes[2].toInt() and 0xff
+  if (bytes.size != 3 + 2 * count) return null
+  return Payload.SupportedFunctions((0 until count).mapTo(HashSet(count)) { bytes[3 + 2 * it] })
+}
+
+/**
+ * Decodes an NC/ASM record, rejecting the shapes Sound Connect 13.4.0's validators reject (`fn0.f`
+ * for [NcAsmType.DUAL], `fn0.g` for [NcAsmType.DUAL_NOISE_ADAPTATION]): a wrong size or an
+ * out-of-range on/off, mode, focus-on-voice, noise-adaptation or sensitivity byte.
+ */
 private fun parseAncStatus(bytes: ByteArray): Payload.AncStatus? {
-  if (bytes.size < 7) return null
+  if (bytes.size < 2) return null
+  val type = NcAsmType.fromByte(bytes[1]) ?: return null
+  if (bytes.size != type.recordSize) return null
+  val on = bytes[3].asFlag() ?: return null
+  val ambient = bytes[4].asFlag() ?: return null
+  val focusOnVoice = bytes[5].asFlag() ?: return null
   val mode =
       when {
-        bytes[3].toInt() == 0 -> AncMode.OFF
-        bytes[4].toInt() == 0 -> AncMode.NOISE_CANCELLING
-        else -> AncMode.AMBIENT_SOUND
+        !on -> AncMode.OFF
+        ambient -> AncMode.AMBIENT_SOUND
+        else -> AncMode.NOISE_CANCELLING
       }
-  return Payload.AncStatus(
-      mode = mode,
-      voicePassthrough = bytes[5].toInt() == 1,
-      ambientLevel = bytes[6].toInt() and 0xff,
-  )
+  val settings =
+      NcAsmSettings(
+          mode = mode,
+          focusOnVoice = focusOnVoice,
+          ambientLevel = bytes[6].toInt() and 0xff,
+      )
+  return when (type) {
+    NcAsmType.DUAL -> Payload.AncStatus(type, settings)
+    NcAsmType.DUAL_NOISE_ADAPTATION -> {
+      val noiseAdaptive = bytes[7].asFlag() ?: return null
+      val sensitivity = NoiseAdaptiveSensitivity.fromByte(bytes[8]) ?: return null
+      Payload.AncStatus(
+          type,
+          settings.copy(noiseAdaptive = noiseAdaptive, noiseAdaptiveSensitivity = sensitivity),
+      )
+    }
+  }
 }
+
+private fun Byte.asFlag(): Boolean? =
+    when (this.toInt()) {
+      0 -> false
+      1 -> true
+      else -> null
+    }
 
 /**
  * Decodes a `0xc9` telemetry record's embedded ASCII event name and, if it names a physical gesture

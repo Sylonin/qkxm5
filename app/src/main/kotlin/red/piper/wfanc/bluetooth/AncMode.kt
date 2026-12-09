@@ -1,6 +1,6 @@
 package red.piper.wfanc.bluetooth
 
-/** The three noise-control modes the WF-1000XM5 supports. */
+/** The three noise-control modes the WF-1000XM5 and WF-1000XM6 support. */
 enum class AncMode {
   OFF,
   NOISE_CANCELLING,
