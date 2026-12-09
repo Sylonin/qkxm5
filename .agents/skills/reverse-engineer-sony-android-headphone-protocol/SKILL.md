@@ -1,6 +1,6 @@
 ---
 name: reverse-engineer-sony-android-headphone-protocol
-description: "Reverse-engineering Sony Sound Connect MDR/tandem Bluetooth protocol (WF-/WH-): hidden settings, tap actions, missing 0xc9 tap telemetry"
+description: 'Reverse-engineering Sony Sound Connect MDR/tandem Bluetooth protocol (WF-/WH-): hidden settings, tap actions, missing 0xc9 tap telemetry'
 ---
 
 ## Two complementary techniques
@@ -23,6 +23,7 @@ description: "Reverse-engineering Sony Sound Connect MDR/tandem Bluetooth protoc
 Symptom: Init, ANC, battery and preset GET/SET frames all arrive, but physical taps and holds produce no frame and no parse failure. The earbuds stream gesture events only after a client subscribes; Sound Connect subscribes on every connection, so captures made while it was active look as if telemetry is unconditional.
 
 Fix: after Init on every connection, send as Command1 (message type `0x0c`) payload `[0xc4, 0x01, 0x00]`:
+
 - `0xc4` = `table1.Command.LOG_SET_STATUS`.
 - `0x01` = `LogInquiredType.TIME_SERIES_OPERATIONLOG_NOTIFIER`: turns on the `0xc9` `keyXTap`/`keyXDoubleTap`/`keyXHold` and `opPlay`/`opNext` stream.
 - `0x00` = `EnableDisable.ENABLE` (ENABLE is 0x00, not 0x01 in this enum).
@@ -31,6 +32,7 @@ Fix: after Init on every connection, send as Command1 (message type `0x0c`) payl
 Verify: log every raw inbound COMMAND1/COMMAND2 payload before parsing (a `parsePayload` returning null hides frames), hold one earbud, expect `c9 01 08 6b 65 79 52 48 6f 6c 64 ...` (`keyRHold`).
 
 Finding opcodes in Sound Connect smali (`apktool d`, see the android-apk-reverse-engineering-nixos skill):
+
 - Opcode enum: `com/sony/songpal/tandemfamily/message/mdr/v2/table1/Command.smali`; log params: `.../table1/log/param/LogInquiredType.smali`.
 - Payload builders sit in obfuscated classes such as `nf0/f$b` (action log) and `nf0/g$b` (time series). Find them by grepping for the enum type descriptor, then read the builder's `b([B)Z` validator for the exact byte layout.
 

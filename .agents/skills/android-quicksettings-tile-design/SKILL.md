@@ -1,11 +1,12 @@
 ---
 name: android-quicksettings-tile-design
-description: "Use when designing or debugging an Android Quick Settings TileService: long-press, live info, greyed-out or flickering tiles."
+description: 'Use when designing or debugging an Android Quick Settings TileService: long-press, live info, greyed-out or flickering tiles.'
 ---
 
 # Android Quick Settings Tile Design
 
 ## Long-press has no API
+
 `TileService`'s entire method surface (confirmed via `javap -p` on the real API 37
 `android.jar`): `onClick()`, `onTileAdded()`, `onTileRemoved()`, `onStartListening()`,
 `onStopListening()`, `showDialog(Dialog)`, `startActivityAndCollapse(...)`,
@@ -13,6 +14,7 @@ description: "Use when designing or debugging an Android Quick Settings TileServ
 third-party tile is a platform-level gesture handled entirely by SystemUI: by default
 it opens the app's "App info" screen, or, if the app declares an activity with the
 `ACTION_QS_TILE_PREFERENCES` intent filter, routes there instead. That routing:
+
 - Always collapses the shade first (it's a real activity launch) — a native in-shade
   expand like Wi-Fi's is not achievable for third-party tiles via any public API.
 - Is unreliable for tiles shown in the collapsed "QQS" row (the icon strip visible
@@ -25,6 +27,7 @@ detail screen, not the primary UX, and style it as a bottom-anchored sheet with 
 fade transition to read as close to a native panel as an ordinary activity launch can.
 
 ## Never use STATE_UNAVAILABLE for a retriable resource
+
 Android makes `Tile.STATE_UNAVAILABLE` tiles **non-clickable at the system level**. If
 the tile's underlying resource (a Bluetooth device, a flaky connection) can drop and
 needs a tap to retry, setting `STATE_UNAVAILABLE` whenever it's not connected permanently
@@ -33,6 +36,7 @@ greys out the tile the moment it drops, with no way back in except a long-press 
 (disconnected/connecting/failed) to `STATE_INACTIVE` instead, so a tap can always retry.
 
 ## Don't flash a loading placeholder over cached data
+
 When a tile backs onto a lease-counted or lazily-reconnecting resource that caches its
 last-known state (e.g. last-known battery %, last-known mode) across disconnects, a
 naive `updateTile()` that branches strictly on connection state — "Connected → show

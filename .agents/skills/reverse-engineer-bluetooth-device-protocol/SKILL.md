@@ -1,6 +1,6 @@
 ---
 name: reverse-engineer-bluetooth-device-protocol
-description: "Use to reverse-engineer a proprietary Bluetooth (RFCOMM or BLE GATT) device protocol from its Android app: hidden commands, settings, telemetry."
+description: 'Use to reverse-engineer a proprietary Bluetooth (RFCOMM or BLE GATT) device protocol from its Android app: hidden commands, settings, telemetry.'
 ---
 
 ## When to use
