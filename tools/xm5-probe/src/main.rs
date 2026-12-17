@@ -3,7 +3,7 @@
 // Live listener mode: connects once, enables tap telemetry, prints every decoded Command1/Command2
 // frame with a timestamp so gestures performed on the real earbuds can be correlated interactively.
 //
-// Env vars (all hex): EARBUDS_ADDR=AA:BB:.. (default: the XM5 below), SET_PRESET=paramId:byte,..,
+// Env vars (all hex): EARBUDS_ADDR=AA:BB:.. (required), SET_PRESET=paramId:byte,..,
 // GET_PARAM=[messageType:]paramId,.., SEND=[messageType:]payload,.. (raw payloads, e.g.
 // SEND=0600,6619,f003 asks for the support-function list, the XM6 NC/ASM record, and the
 // touch-sensor capability).
@@ -21,7 +21,6 @@ const TRAILER: u8 = 0x3c;
 const ESCAPE: u8 = 0x3d;
 const ESCAPE_MASK: u8 = 0b1110_1111;
 const SONY_SERVICE_UUID: Uuid = Uuid::from_u128(0x956C7B26_D49A_4BA8_B03F_B17D393CB6E2);
-const DEFAULT_EARBUDS_ADDR: &str = "00:11:22:33:44:66";
 
 fn checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |acc, b| acc.wrapping_add(*b))
@@ -223,7 +222,8 @@ async fn handle_frame(stream: &mut Stream, f: &Frame, start: Instant) -> Result<
 async fn main() -> Result<()> {
     let session = Session::new().await?;
     let adapter = session.default_adapter().await?;
-    let addr_str = std::env::var("EARBUDS_ADDR").unwrap_or_else(|_| DEFAULT_EARBUDS_ADDR.to_string());
+    let addr_str = std::env::var("EARBUDS_ADDR")
+        .context("set EARBUDS_ADDR to the earbuds' Bluetooth address")?;
     let addr: Address = addr_str.parse().context("bad EARBUDS_ADDR")?;
     let device = adapter.device(addr)?;
 
