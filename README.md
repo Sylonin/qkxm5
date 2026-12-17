@@ -202,3 +202,9 @@ long-press routing across QQS vs. full QS row) — that's the user's own hardwar
 and the two behavioral bugs fixed in this round (tile going permanently unavailable; long-press
 not firing from the small tile) were both reported directly by the user from real usage and
 treated as ground truth rather than re-tested blind.
+
+## Licence
+
+GPL-3.0-or-later (see `LICENSE`). The frame format and the first commands started as a port of
+usering-around/sony-wf1000xm5-controller, which is BSD-3-Clause licensed. `NOTICE` holds its
+licence notice and lists the other sources.
