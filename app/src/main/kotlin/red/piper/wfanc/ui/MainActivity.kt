@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -59,6 +60,7 @@ import red.piper.wfanc.DebugLog
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
 import red.piper.wfanc.bluetooth.AncMode
+import red.piper.wfanc.bluetooth.AncNotAppliedException
 import red.piper.wfanc.bluetooth.ConnectionState
 import red.piper.wfanc.bluetooth.EarbudsBatteryState
 import red.piper.wfanc.bluetooth.EarbudsRepository
@@ -141,7 +143,16 @@ private fun MainScreen(repository: EarbudsRepository) {
       AncModeSelector(
           current = ancMode,
           enabled = hasBluetoothPermission,
-          onSelect = { mode -> scope.launch { runCatching { repository.setAncMode(mode) } } },
+          onSelect = { mode ->
+            scope.launch {
+              runCatching { repository.setAncMode(mode) }
+                  .onFailure {
+                    if (it is AncNotAppliedException) {
+                      Toast.makeText(context, it.reason.messageRes(), Toast.LENGTH_LONG).show()
+                    }
+                  }
+            }
+          },
       )
 
       BatteryCard(
@@ -199,6 +210,8 @@ private fun ConnectionStatusCard(state: ConnectionState) {
             stringResource(R.string.status_connecting) to MaterialTheme.colorScheme.tertiary
         ConnectionState.Disconnected ->
             stringResource(R.string.status_disconnected) to MaterialTheme.colorScheme.outline
+        ConnectionState.ClosedByEarbuds ->
+            stringResource(R.string.status_closed_by_earbuds) to MaterialTheme.colorScheme.outline
         is ConnectionState.Failed -> state.reason to MaterialTheme.colorScheme.error
       }
   ElevatedCard {

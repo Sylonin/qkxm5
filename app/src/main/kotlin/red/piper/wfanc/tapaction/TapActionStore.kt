@@ -1,11 +1,19 @@
 package red.piper.wfanc.tapaction
 
+import android.annotation.SuppressLint
 import android.content.Context
 import red.piper.wfanc.bluetooth.AssignablePreset
 import red.piper.wfanc.bluetooth.EarbudSide
 import red.piper.wfanc.bluetooth.TapGesture
+import red.piper.wfanc.bluetooth.TouchAction
+import red.piper.wfanc.bluetooth.TouchActionEntry
+import red.piper.wfanc.bluetooth.TouchExtPreset
+import red.piper.wfanc.bluetooth.TouchFunction
+import red.piper.wfanc.bluetooth.TouchMemory
+import red.piper.wfanc.bluetooth.VoiceAssistant
 
 private const val PREFS_NAME = "tap_actions"
+private const val KEY_SAVED_VOICE_ASSISTANT = "saved_voice_assistant"
 private const val KEY_ENABLED = "enabled"
 private const val KEY_CONNECT_BATTERY_ALERT = "connect_battery_alert"
 private const val KEY_CONNECT_BATTERY_CHIP = "connect_battery_chip"
@@ -21,6 +29,33 @@ private fun basePresetKey(profile: TapProfile, side: EarbudSide) =
 
 private fun aloneEnabledKey(side: EarbudSide) = "solo_enabled_${side.name}"
 
+private fun savedExtKey(preset: AssignablePreset) = "saved_ext_${preset.name}"
+
+/**
+ * Text form of a saved Custom entry, `action=function` pairs in hex: `00=02,01=23,22=10`. The
+ * preset is part of the key, so it is not repeated here.
+ */
+internal fun encodeExtEntry(entry: TouchExtPreset): String =
+    entry.actions.joinToString(",") {
+      "%02x=%02x"
+          .format(it.action.byteValue.toInt() and 0xff, it.function.byteValue.toInt() and 0xff)
+    }
+
+/** Inverse of [encodeExtEntry]; `null` if the text is damaged or names an unknown value. */
+internal fun decodeExtEntry(preset: AssignablePreset, text: String): TouchExtPreset? {
+  val actions =
+      text.split(',').map { pair ->
+        val (action, function) = pair.split('=').takeIf { it.size == 2 } ?: return null
+        val actionByte = action.toIntOrNull(16) ?: return null
+        val functionByte = function.toIntOrNull(16) ?: return null
+        TouchActionEntry(
+            TouchAction.fromByte(actionByte.toByte()) ?: return null,
+            TouchFunction.fromByte(functionByte.toByte()) ?: return null,
+        )
+      }
+  return TouchExtPreset(preset, actions)
+}
+
 /**
  * Which gesture set a side uses: its normal one, or the one for when it's the only earbud
  * connected.
@@ -34,14 +69,51 @@ enum class TapProfile(internal val keyPrefix: String) {
  * Persists the tap-action config: whether [TapActionService] is on, the [TapAction] for each
  * [TapGesture], and each side's "earbud default" [AssignablePreset]. The base preset is what the
  * side runs on the earbuds whenever it isn't handed over to this app; a side with any customized
- * gesture is handed over ([effectivePreset] is [AssignablePreset.NO_FUNCTION]) while the service is
- * enabled. 1.1-era `pkg_*` entries, which have no `action_*` key, decode as [TapAction.LaunchApp].
+ * gesture is handed over while the service is enabled, either whole ([effectivePreset] is
+ * [AssignablePreset.NO_FUNCTION]) or gesture by gesture on a model with Custom presets, see
+ * [computeTouchTarget]. 1.1-era `pkg_*` entries, which have no `action_*` key, decode as
+ * [TapAction.LaunchApp]. It also keeps what the app must give back to the earbuds ([TouchMemory]).
  * Each side can also enable a [TapProfile.ALONE] profile (same keys with a `solo_` prefix), used
  * instead while it's the only earbud connected. Plain `SharedPreferences`: the whole config is a
  * handful of small values.
  */
-class TapActionStore(context: Context) {
+class TapActionStore(context: Context) : TouchMemory {
   private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  /**
+   * Written with `commit()`: the earbuds already switched the assistant off when this is saved, so
+   * the value must not be lost if the process dies right after.
+   */
+  @set:SuppressLint("ApplySharedPref")
+  override var savedVoiceAssistant: VoiceAssistant?
+    get() =
+        if (prefs.contains(KEY_SAVED_VOICE_ASSISTANT)) {
+          VoiceAssistant(prefs.getInt(KEY_SAVED_VOICE_ASSISTANT, 0).toByte())
+        } else null
+    set(value) {
+      val edit = prefs.edit()
+      if (value == null) edit.remove(KEY_SAVED_VOICE_ASSISTANT)
+      else edit.putInt(KEY_SAVED_VOICE_ASSISTANT, value.byteValue.toInt())
+      edit.commit()
+    }
+
+  /** Written with `commit()` for the same reason as [savedVoiceAssistant]. */
+  override fun savedExtEntry(preset: AssignablePreset): TouchExtPreset? =
+      prefs.getString(savedExtKey(preset), null)?.let { decodeExtEntry(preset, it) }
+
+  @SuppressLint("ApplySharedPref")
+  override fun setSavedExtEntry(preset: AssignablePreset, entry: TouchExtPreset?) {
+    val edit = prefs.edit()
+    if (entry == null) edit.remove(savedExtKey(preset))
+    else edit.putString(savedExtKey(preset), encodeExtEntry(entry))
+    edit.commit()
+  }
+
+  /** Every Custom entry saved so far, keyed by its preset. */
+  fun savedExtEntries(): Map<AssignablePreset, TouchExtPreset> =
+      listOf(AssignablePreset.CUSTOM1, AssignablePreset.CUSTOM2)
+          .mapNotNull { preset -> savedExtEntry(preset)?.let { preset to it } }
+          .toMap()
 
   var enabled: Boolean
     get() = prefs.getBoolean(KEY_ENABLED, false)
@@ -101,6 +173,17 @@ class TapActionStore(context: Context) {
 
   fun isSideCustomized(side: EarbudSide, profile: TapProfile): Boolean =
       TapGesture.entries.any { it.side == side && actionFor(it, profile) != TapAction.Default }
+
+  /** What the touch target computation needs for [side]; null until a base preset is known. */
+  internal fun sideConfig(side: EarbudSide, profile: TapProfile): SideConfig? {
+    val base = basePreset(side, profile) ?: return null
+    val customised =
+        TapGesture.entries
+            .filter { it.side == side && actionFor(it, profile) != TapAction.Default }
+            .map { it.kind() }
+            .toSet()
+    return SideConfig(base, customised)
+  }
 
   fun isAloneProfileEnabled(side: EarbudSide): Boolean =
       prefs.getBoolean(aloneEnabledKey(side), false)

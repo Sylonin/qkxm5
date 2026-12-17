@@ -1,22 +1,29 @@
 package red.piper.wfanc.bluetooth
 
 /**
- * A touch-sensor "preset" the WF-1000XM5 firmware can bind to a whole side (left/right) at once,
- * governing what all four gestures on that side ([TapGesture.LEFT_TAP]..[TapGesture.LEFT_HOLD] or
- * the right-side equivalents) locally do, e.g. `PLAYBACK_CONTROL` binds Tap/DoubleTap/TripleTap to
+ * A touch-sensor "preset" the earbuds can bind to a whole side (left/right) at once, governing what
+ * the gestures on that side ([TapGesture.LEFT_TAP]..[TapGesture.LEFT_HOLD] or the right-side
+ * equivalents) locally do, e.g. `PLAYBACK_CONTROL` binds Tap/DoubleTap/TripleTap to
  * Play-Pause/Next/Previous. [byteValue] is the literal wire value, register-accurately extracted
  * from `ProtocolAssignablePreset` in Sony Sound Connect 13.2.1's decompiled APK
  * (`com.sony.songpal.mdr.kmp.tandem.command.v2.table1.system`) and confirmed live: setting param
  * 0x03 (left side) to [PLAYBACK_CONTROL] and back to [AMBIENT_SOUND_CONTROL_QUICK_ACCESS] on real
  * hardware matched the app's own UI exactly.
  *
+ * Which presets a model accepts differs, and the touch capability ([TouchCapability]) says which:
+ * - The WF-1000XM5 accepts every pair, including [NO_FUNCTION], and rejects `CUSTOM1`/`CUSTOM2`.
+ * - The WF-1000XM6 offers [AMBIENT_SOUND_CONTROL_QUICK_ACCESS], [PLAYBACK_CONTROL], [NO_FUNCTION]
+ *   and one Custom preset per side ([CUSTOM1] left, [CUSTOM2] right). A Custom preset has no fixed
+ *   behaviour: each gesture runs the function stored for it (see [TouchExtSettings]), which can be
+ *   [TouchFunction.NO_FUNCTION]. Writing a pair in which neither side is [PLAYBACK_CONTROL] makes
+ *   the XM6 ask a question first (see [AlertMessage]).
+ *
  * Only three of these ([AMBIENT_SOUND_CONTROL_QUICK_ACCESS], [PLAYBACK_CONTROL], [NO_FUNCTION] via
- * "Not Assigned") are ever offered by Sound Connect's touch-sensor settings screen -- the rest
- * (voice assistants, Teams, the unlabeled `CUSTOM1`/`CUSTOM2`) exist in the protocol/firmware but
- * are filtered out of that UI. [NO_FUNCTION] is the one this app cares about beyond display: it
- * silences every local reaction on that side while [TapGesture] wire events keep firing exactly as
- * before (verified live: a `keyLHold` unassigned-gesture event arrived with no paired `op*` local
- * action), making it the way to hand a whole side over to fully custom, app-defined actions.
+ * "Not Assigned") are offered by Sound Connect's touch-sensor settings screen; the rest exist in
+ * the protocol and firmware but are filtered out of that UI. [NO_FUNCTION] silences every local
+ * reaction on that side while [TapGesture] wire events keep firing exactly as before (verified live
+ * on an XM5: a `keyLHold` unassigned-gesture event arrived with no paired `op*` local action),
+ * making it the way to hand a whole side over to app-defined actions.
  */
 enum class AssignablePreset(val byteValue: Byte) {
   AMBIENT_SOUND_CONTROL(0x00),

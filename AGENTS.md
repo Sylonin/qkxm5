@@ -34,23 +34,28 @@ red.piper.wfanc/
 ├── WfancApp                          application-scoped EarbudsRepository singleton (by lazy); DebugLog.init()
 ├── DebugLog.kt                        toggleable verbose Bluetooth-frame/gesture logging (off by default)
 ├── bluetooth/
-│   ├── Framing.kt                     byte-stuffed frame encode/decode (FrameDecoder) + checksum
+│   ├── Framing.kt                     byte-stuffed frame encode/decode; FrameDecoder resyncs, never throws
 │   ├── Command.kt                     outbound Command sealed interface + opcodes; buildCommand()
 │   ├── Payload.kt                     inbound Payload sealed interface; parsePayload() dispatch
 │   ├── AncMode.kt / BatteryType.kt    ANC + battery wire enums
 │   ├── NcAsmType.kt                   per-model NC/ASM record (0x17 XM5, 0x19 XM6) + NcAsmSettings
 │   ├── SupportedEarbuds.kt            supported model names; bonded-device matcher (skips LE-only LE_<model>)
 │   ├── TapGesture.kt                  8 touch-sensor gesture wire names (keyLTap, keyRHold, ...)
-│   ├── AssignablePreset.kt            touch-sensor preset wire enum (32 values, only 3 in Sony's UI)
+│   ├── AssignablePreset.kt            touch-sensor preset wire enum (3 in Sony's UI, plus Custom 1/2 on the XM6)
+│   ├── TouchSettings.kt               wire types for the touch capability, per-gesture ("ext") settings, voice assistant, alerts, wear state
+│   ├── TouchSettingsController.kt     reads and writes the touch state; answers the XM6's alert questions
+│   ├── AncNotApplied.kt               AncNotAppliedException + the reason picked when the earbuds refuse a mode
 │   ├── BluetoothPermissions.kt        Context.hasBluetoothConnectPermission() extension
-│   ├── EarbudsConnection.kt           owns one BluetoothSocket; send-and-await-ack, auto-ack inbound
-│   └── EarbudsRepository.kt           lease-counted connection lifecycle; StateFlow<ConnectionState/AncMode/Battery/presets>, tapEvents SharedFlow
+│   ├── EarbudsConnection.kt           owns one transport; send with ACK check and resend, ACK-before-parse, duplicate drop; request<T>()
+│   └── EarbudsRepository.kt           lease-counted connection lifecycle; StateFlow<ConnectionState/AncMode/Battery/touch/wearing>, tapEvents SharedFlow
 ├── tile/NoiseCancellingTileService.kt Quick Settings tile
 ├── tapaction/
 │   ├── TapAction.kt                   TapAction sealed interface + storage codec; NativeReaction per-preset gesture map
 │   ├── TapActionStore.kt              SharedPreferences: gesture -> TapAction, per-side base preset, service on/off
-│   ├── EarbudPresetSync.kt            syncEarbudPresets(): make the earbuds run store.effectivePreset() on both sides
-│   ├── TapActionService.kt            foreground service (connectedDevice type); permanent lease; performs/emulates actions; battery notification + connect alert; reconnects on ACL_CONNECTED
+│   ├── TouchTargetPlan.kt             computeTouchTarget(): the presets and Custom-preset gestures the earbuds should run
+│   ├── GestureDecision.kt             decideGesture(): the app acts only if the earbuds did not already react
+│   ├── EarbudPresetSync.kt            syncEarbudPresets(): compute the target and write it through the repository
+│   ├── TapActionService.kt            foreground service (connectedDevice type); permanent lease; performs/emulates actions; battery notification + connect alert; reconnects with bounded backoff on ACL_CONNECTED or a lost session
 │   └── TapActionBootReceiver.kt       restarts the service on BOOT_COMPLETED / MY_PACKAGE_REPLACED if enabled
 └── ui/
     ├── MainActivity.kt                permission + manual controls + battery + "add tile" button
@@ -65,7 +70,7 @@ red.piper.wfanc/
 acquires/releases a lease (`acquire()`/`release()`, or `acquireAndRefresh(callerScope)` which also
 kicks a `runCatching { refreshAll() }`) rather than touching `EarbudsConnection` directly. The
 socket opens lazily on first command and closes `IDLE_DISCONNECT_DELAY_MS` (20_000L) after the
-last lease releases (`app/src/main/kotlin/red/piper/wfanc/bluetooth/EarbudsRepository.kt:34,106-120`).
+last lease releases (`IDLE_DISCONNECT_DELAY_MS` in `EarbudsRepository.kt`).
 `TapActionService` holds a **permanent** lease for as long as it's running — the only holder that
 never calls `release()` — which is what lets tap actions fire with no activity/tile visible.
 
@@ -73,25 +78,29 @@ never calls `release()` — which is what lets tap actions fire with no activity
 `onStartListening`, activity `onStart`) call it with the default `force = false` and back off new
 connection attempts for `CONNECT_FAILURE_COOLDOWN_MS` (15_000L) after any prior failure, tracked
 via `lastConnectFailureAtMs`. An explicit user tap (`NoiseCancellingTileService.onClick()` →
-`setAncMode()`) always passes `force = true` and bypasses the cooldown
-(`EarbudsRepository.kt:33-46,75,132-140`).
+`setAncMode()`) always passes `force = true` and bypasses the cooldown. A session that ends because
+the earbuds close it (`49 0f`) or the link drops also sets the cooldown.
 
 **State exposure.** `EarbudsRepository` exposes `connectionState: StateFlow<ConnectionState>`
-(`Disconnected`/`Connecting`/`Connected`/`Failed(reason)`), `ancMode: StateFlow<AncMode?>`,
-`battery: StateFlow<EarbudsBatteryState>`, `leftPreset`/`rightPreset: StateFlow<AssignablePreset?>`,
-and `tapEvents: SharedFlow<TapGesture>`. UI collects with
+(`Disconnected`/`Connecting`/`Connected`/`ClosedByEarbuds`/`Failed(reason)`),
+`ancMode: StateFlow<AncMode?>`, `battery: StateFlow<EarbudsBatteryState>`,
+`touch: StateFlow<TouchState>` (presets, capability, per-gesture settings, voice assistant),
+`wearing: StateFlow<WearState>`, `ancAvailable: StateFlow<Boolean?>`, `tapEvents: SharedFlow<TapGesture>` and `sessionLost: SharedFlow<Unit>` (a session ended on an error). UI collects with
 `collectAsStateWithLifecycle()`/`combine(...)`; no ViewModel layer, no DI framework — the single
 `EarbudsRepository` instance is looked up as `(application as WfancApp).earbudsRepository` from
 every consumer (`WfancApp.kt:6-8`, used identically in `MainActivity`, `TapActionsActivity`,
 `BatteryInfoActivity`, `NoiseCancellingTileService`, `TapActionService`).
 
 **Wire protocol (table1/table2).** Frame: `0x3e HEADER | MessageType(1B) | seq(1B) | len(4B BE) | payload(len B) | checksum(1B) | 0x3c TRAILER`; `0x3e`/`0x3c`/`0x3d` inside the framed region are
-byte-stuffed as `0x3d, (byte & 0xef)` (`Framing.kt:6-24`). `MessageType`: Ack=`0x1`,
-Command1/"table1"=`0xc`, Command2/"table2"=`0xe` (mostly unexplored — see `tools/xm5-probe`).
-Protocol is strictly ping-pong per direction (`EarbudsConnection.send` under `sendMutex`); inbound
-frames are auto-acked independent of any outbound command in flight.
+byte-stuffed as `0x3d, (byte & 0xef)` (`Framing.kt`). `MessageType`: Ack=`0x1`,
+Command1/"table1"=`0xc`, Common=`0xd`, Command2/"table2"=`0xe`, LargeCommand1=`0x2c`; every kind
+except Ack must be ACKed. Table 2 is mostly unexplored (see `tools/xm5-probe`); the app reads only
+the wear status from it. One outbound command is in flight at a time (`EarbudsConnection.send`
+under `sendMutex`); inbound frames are ACKed independently of it. The ACK, resend and duplicate
+rules follow Sound Connect and are in the `EarbudsConnection` KDoc; change them only with that
+source (`wl0/c.java` in jadx 13.4.0) at hand.
 
-Two payload families matter for tap actions, both under `MessageType.COMMAND1`:
+These payload families matter for tap actions, all under `MessageType.COMMAND1`:
 
 - **`0xc9` — tap telemetry, but only after a client asks.** The earbuds send none until sent
   `Command.EnableTapTelemetry` (`0xc4 0x01 0x00`, `LOG_SET_STATUS` enabling the
@@ -100,33 +109,55 @@ Two payload families matter for tap actions, both under `MessageType.COMMAND1`:
   frame arrived for any gesture without it. Once enabled, telemetry fires unconditionally on every
   physical gesture regardless of local assignment: ASCII event names `"keyLTap"`,
   `"keyRDoubleTap"`, `"keyLHold"`, etc., plus resulting `"opPlay"`/`"opNext"` and unrelated
-  `"rUnitWear"`/`"rUnitRemove"` in-ear events. `Payload.parseTapTelemetry` (`Payload.kt:88-110`)
-  tries two length-prefix byte offsets since both shapes were observed live for the same dataType
+  `"rUnitWear"`/`"rUnitRemove"` in-ear events (parsed to `Payload.WearEvent`).
+  `Payload.parseTapTelemetry` tries two length-prefix byte offsets since both shapes were observed
+  live for the same dataType
   — matches the standalone probe's `describe_c9` in `tools/xm5-probe/src/main.rs`. A separate
   `LogInquiredType.ACTION_LOG_NOTIFIER` (type `0x00`) exists at the same opcode; it only makes the
   earbuds upload a JSON usage-statistics blob, not gesture events — don't confuse the two.
-- **`0xf6`/`0xf7`/`0xf8` (param id `0x03`, `ASSIGNABLE_SETTINGS_PARAM_ID`)** — GET/RET/SET of
-  touch-sensor presets. **One combined record for both earbuds**, content
-  `[0x02, leftPresetByte, rightPresetByte]` (`Command.kt:10-21`). Proved live: changing only the
-  third content byte flips the right earbud's behavior independently of the left; an exhaustive
-  sweep of every responsive param id in Command1's `0x00..0x70` and Command2's `0x00..0x10` found
-  no second, per-side record. **Never write `SetAssignablePresets` without both intended values**
-  — the only writer is `syncEarbudPresets` (`tapaction/EarbudPresetSync.kt`), which GETs the live
-  record, fills any missing stored base preset from it, then SETs
-  `TapActionStore.effectivePreset()` for both sides via `EarbudsRepository.setAssignablePresets`.
+- **`0xf6`/`0xf7`/`0xf8`/`0xf9` (param id `0x03`, `ASSIGNABLE_SETTINGS_PARAM_ID`)** — GET/RET/SET/
+  NOTIFY of touch-sensor presets. **One combined record for both earbuds**, content
+  `[0x02, leftPresetByte, rightPresetByte]` (`Command.SetAssignablePresets`). Proved live: changing
+  only the third content byte flips the right earbud's behavior independently of the left; an
+  exhaustive sweep of every responsive param id in Command1's `0x00..0x70` and Command2's
+  `0x00..0x10` found no second, per-side record. **Never write `SetAssignablePresets` without both
+  intended values.** After every write the earbuds notify the presets they run now, applied or
+  refused, so read that back instead of trusting the write.
+- **Per-gesture settings of a Custom preset (WF-1000XM6, support function `0xF3`)** — the same
+  param id `0x03` with other opcodes: capability `f0`→`f1`, ext settings `fa`→`fb`, write `fc`,
+  notify `fd`. The ext record lists every preset's `(action, function)` pairs and a write replaces
+  the whole list, so a change starts from a fresh read (`TouchExtSettings.applying`). Order matters:
+  write the ext record first, then the preset pair (`TouchSettingsController.apply`).
+- **Voice assistant (`f6 04`→`f7 04`, write `f8 04`, notify `f9 04`; `30` on, `ff` off) and
+  alerts (support function `0x90`).** The XM6 refuses a preset pair in which no side is on
+  `PLAYBACK_CONTROL` unless the app answers its question `99 00 <message> 01` with
+  `98 00 <message> 01`, and it then switches the voice assistant off and leaves it off.
+  `EnableAlerts` (`94 00 00`) must be sent first or such writes are silently refused.
+  `TouchSettingsController` answers yes only to the four "disable voice assistant" cautions while
+  its own write is pending, and `TapActionStore.savedVoiceAssistant` makes it restore the
+  assistant afterwards, including after a restart.
 
-Only 3 of `AssignablePreset`'s 32 wire values (`AssignablePreset.kt:21-49`) are ever offered by
-Sound Connect's own UI: `AMBIENT_SOUND_CONTROL_QUICK_ACCESS`, `PLAYBACK_CONTROL`, `NO_FUNCTION`
-("Not Assigned") — mirrored in `TapActionsActivity.BASE_PRESET_OPTIONS`. `NO_FUNCTION` silences a
-whole side's local reactions while `0xc9` gesture detection keeps firing exactly as before; there
-is no per-gesture silencing. Hand-over is therefore automatic and per side: while custom actions
-are on, a side with any non-`Default` gesture runs `NO_FUNCTION`, and `TapActionService` emulates
-that side's remaining default gestures from `nativeReaction(basePreset, gesture)` (Quick Attention
-and Quick Access can't be emulated). Rapid 4+-tap volume (`rapidTapVolume`) is lost too: it sends
-only after-the-fact `opRepeatVol*`/`opVol*` records, and a `NO_FUNCTION` side sends nothing for it.
-No other preset byte works as a replacement (the earbuds reject all but `0x10`/`0x20`/`0x35`/`0xff`,
-and `0x10` ignores rapid taps). Turning custom actions off restores each side's stored base
-preset. `TapActionService` resyncs on every `Connected` transition.
+Per-gesture hand-over. The WF-1000XM6 offers a Custom preset per side (`CUSTOM1` left, `CUSTOM2`
+right) whose gestures each run a stored function, `NO_FUNCTION` included. While custom actions are
+on, `computeTouchTarget` puts a side with any non-`Default` gesture on its Custom preset, sets the
+customised gestures to `NO_FUNCTION` and every other gesture to what the side's base preset does
+(where the Custom preset offers it), so only the customised gestures are handed over. The user's
+own Custom entry is saved in `TapActionStore` (`saved_ext_*`) before the first overwrite and written
+back when the hand-over ends. A model without a usable Custom preset (the WF-1000XM5, whose
+capability reply has not been captured) falls back to `NO_FUNCTION` for the whole side, and
+`TapActionService` then emulates the side's remaining default gestures from
+`nativeReaction(basePreset, gesture)`. Quick Attention and Quick Access can't be emulated. `0xc9`
+telemetry fires whether or not anything runs for a gesture, so `decideGesture` reads the live
+`TouchState` to see if the earbuds already reacted; the app then does nothing, which prevents a
+double toggle. Rapid 4+-tap volume (`rapidTapVolume`) is lost on a handed-over side: it sends only
+after-the-fact `opRepeatVol*`/`opVol*` records and `NO_FUNCTION` sends nothing for it.
+
+Only 3 of `AssignablePreset`'s wire values are offered by Sound Connect's own UI:
+`AMBIENT_SOUND_CONTROL_QUICK_ACCESS`, `PLAYBACK_CONTROL`, `NO_FUNCTION` ("Not Assigned"), mirrored
+in `TapActionsActivity.BASE_PRESET_OPTIONS`. The XM5 rejects every other preset byte except `0x10`
+(Volume Control, which ignores rapid taps); the XM6 also takes `0x71`/`0x72` and stores `0x10` as
+`0xff`. Turning custom actions off restores each side's stored base preset.
+`TapActionService` resyncs on every `Connected` transition.
 
 **Used-alone profile.** Each side can enable a second `TapProfile.ALONE` set (own base preset and
 4 gestures) that `TapActionStore.activeProfile()` selects while custom actions are on and that side
@@ -137,8 +168,10 @@ resyncs presets whenever `aloneSide()` changes; `SetAssignablePresets` is accept
 other earbud is out.
 
 **Model support.** The XM5 and XM6 share every record this app uses except the NC/ASM one. The
-handshake is `Init` → `GetSupportFunctions` (`06 00` → `07 00 n (fn, prio)×n`) →
-`EnableTapTelemetry`, and `NcAsmType.fromSupportedFunctions` picks the record from the declared
+handshake is `Init` (reply: protocol version, table 1 and 2 flags) → `GetSupportFunctions`
+(`06 00` → `07 00 n (fn, prio)×n`) → `EnableTapTelemetry` if `0xC2` is listed → `EnableAlerts` if
+`0x90` is listed. The touch capability, ext and voice-assistant reads are gated on `0xF3`/`0xF4`
+and tried once per session. `NcAsmType.fromSupportedFunctions` picks the record from the declared
 function types, as Sound Connect 13.4.0 does (`hv.e`): `0x6b` → `0x17` (XM5, 7 bytes), `0x6d` →
 `0x19` (XM6, 9 bytes, adds Auto Ambient Sound on/off and its sensitivity). The record type lives
 on the repository's per-connection `Session`; never hardcode it, since the XM6 answers `66 17`
@@ -146,9 +179,12 @@ with an all-zero record that reads as "off". A set replaces the whole record, so
 resends the last reported fields with only the mode changed. The XM6 facts come from a real XM6
 capture (austin-karren/xmbuds `knowledge/xm6-mdr-reads.md`: function list, `67 19`, both battery
 records) and the decompiled Sound Connect 13.4.0 (`fn0.f`/`fn0.g` validators, `dn0.d1` builder).
-Not yet confirmed on an XM6: the `0xc9` gesture names, which preset bytes `f8 03` accepts, and the
-rapid-tap volume records. When several supported models are bonded, `findPairedEarbuds` prefers
-the one with an A2DP or HFP link up.
+Confirmed on an XM6: preset and Custom-preset writes, alerts, the voice assistant, the `keyRTap`,
+`keyRDoubleTap` and `keyRTripleTap` records and the Table 2 wear status (`f2 00` → `f3 00 <code>`,
+no notify when a bud moves). Not confirmed: the hold record names and the rapid-tap volume records.
+A noise-control write the earbuds refuse (one bud out: they switch to Ambient Sound themselves)
+throws `AncNotAppliedException`; `0x65` is an availability flag, never a mode. When several
+supported models are bonded, `findPairedEarbuds` prefers the one with an A2DP or HFP link up.
 
 ## Key Directories
 
@@ -158,11 +194,9 @@ the one with an A2DP or HFP link up.
   `ic_tile_ambient_sound.xml`), `mipmap-anydpi-v26/` (adaptive icon only — no legacy raster
   mipmaps, consistent with minSdk 31). No `res/xml/` — the tile is registered purely via the
   manifest `<service>` entry, no supplementary tile-preferences resource.
-- `app/src/test/kotlin/red/piper/wfanc/bluetooth/` — JVM unit tests: `FramingTest.kt`,
-  `CommandTest.kt`, `PayloadTest.kt`, `AncModeTest.kt`, `NcAsmTypeTest.kt`,
-  `SupportedEarbudsTest.kt`. No test coverage exists outside
-  `bluetooth/` (no UI/Compose tests, no instrumented tests — this app has no emulator to run them
-  against anyway).
+- `app/src/test/kotlin/red/piper/wfanc/{bluetooth,tapaction}/` — JVM unit tests: framing, commands,
+  payloads, `EarbudsConnection` over fake streams, the touch target and gesture decision. No UI/Compose
+  tests, no instrumented tests — this app has no emulator to run them against anyway.
 - `tools/xm5-probe/` — standalone Rust CLI (own `devenv.nix`, `Cargo.toml`; `bluer` + `tokio`), not
   part of the Gradle build. Reimplements framing independently (not shared code with the Kotlin
   codec) as a throwaway-turned-kept protocol-sweeping dev tool.
@@ -210,10 +244,11 @@ before using the other.
   Exception: `TapActionService` acquires once in `onCreate()` and never releases, by design.
   `IDLE_DISCONNECT_DELAY_MS` / `CONNECT_FAILURE_COOLDOWN_MS` constants live in
   `EarbudsRepository.kt` — change both call sites' comments if you retune either.
-  - **Compact write-then-verify.** `setAncMode`/preset writes update the relevant `StateFlow`
-    optimistically on send, then reconcile from the earbuds' own confirmation frame — don't add a
-    blocking round-trip before updating UI state. The one exception: the first `setAncMode` on a
-    connection reads the NC/ASM record before writing it, since the write must carry its fields.
+  - **Write, then verify from the earbuds.** `setAncMode` and the touch writes never set a
+    `StateFlow` from the request: they wait for the earbuds' notify or read the value back, and
+    report a refusal (`AncNotAppliedException`, `TouchApplyResult.applied == false`). The first
+    `setAncMode` on a connection reads the NC/ASM record before writing it, since the write must
+    carry its fields.
 - **Sealed interfaces for wire types, not enums-with-payload.** `Command` (outbound) and `Payload`
   (inbound) are `sealed interface` with `data object`/`data class` variants per shape; `AncMode`,
   `BatteryType`, `TapGesture`, `AssignablePreset` are plain enums with a `byteValue`/`wireName`
@@ -230,7 +265,7 @@ before using the other.
   `runCatching { }.onFailure { Log.w(TAG, ...) }` for best-effort background refreshes that
   shouldn't crash a caller; `parsePayload`/`parseTapTelemetry`/etc. return nullable (`Payload?`)
   rather than throwing on unrecognized/malformed input — unknown payloads are silently ignored, not
-  logged as errors (only true frame desync throws `FrameSyncException`).
+  logged as errors. `FrameDecoder` drops bad frames and resyncs instead of throwing.
 - **SharedPreferences, not a heavier storage layer**, for the small tap-action config
   (`TapActionStore`: `enabled` and `connect_battery_alert` bools, 8 `action_*` kind strings plus `pkg_*` package names, 2
   `base_preset_*` ints, and the same keys with a `solo_` prefix for `TapProfile.ALONE` plus 2
@@ -295,14 +330,15 @@ before using the other.
   `` `parses the combined left right assignable-presets record` ``,
   `` `returns null for a preset record with an unknown param id or too few bytes` `` — see
   `PayloadTest.kt`, `CommandTest.kt`, `FramingTest.kt`, `AncModeTest.kt`. Assertions check exact
-  byte-array/enum round-trips (`assertEquals(Payload.InitReply, parsePayload(...))`), including
+  byte-array/enum round-trips (`parsePayload(...)` against the captured bytes), including
   explicit null-on-malformed-input cases — add coverage here for any new `Command`/`Payload` wire
-  shape, not just a smoke build.
-- **No tests exist outside `app/src/test/kotlin/red/piper/wfanc/bluetooth/`** — no Compose UI
-  tests, no instrumented/androidTest tree, no `detekt`/`ktlint` config (only Android Lint via
-  `gradle lintDebug` plus `treefmt`'s `ktfmt`). This is a real, confirmed gap, not an oversight to
-  silently work around — if a UI regression needs a regression test, there is no existing harness
-  to extend.
+  shape, not just a smoke build. `Xm6Touch` holds the XM6 touch fixtures; `EarbudsConnectionTest`
+  runs the connection over fake streams. There is no JUnit coroutine-test dependency, so tests use
+  `runBlocking`.
+- **No Compose UI tests, no instrumented/androidTest tree, no `detekt`/`ktlint` config** (only
+  Android Lint via `gradle lintDebug` plus `treefmt`'s `ktfmt`). This is a real, confirmed gap, not
+  an oversight to silently work around — if a UI regression needs a regression test, there is no
+  existing harness to extend.
 - Run `devenv shell -- gradle testDebugUnitTest` for unit tests, `lintDebug` for Android Lint;
   both run in CI's `build` stage alongside `assembleDebug`.
 - Real device verification is manual only: `adb install`/`aapt2 dump badging` /

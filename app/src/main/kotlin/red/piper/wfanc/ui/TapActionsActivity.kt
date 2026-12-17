@@ -8,6 +8,7 @@ import android.content.pm.ResolveInfo
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -71,6 +72,7 @@ import red.piper.wfanc.tapaction.TapAction
 import red.piper.wfanc.tapaction.TapActionService
 import red.piper.wfanc.tapaction.TapActionStore
 import red.piper.wfanc.tapaction.TapProfile
+import red.piper.wfanc.tapaction.keepsNativeOnHandOver
 import red.piper.wfanc.tapaction.kind
 import red.piper.wfanc.tapaction.nativeReaction
 import red.piper.wfanc.tapaction.rapidTapVolume
@@ -80,10 +82,11 @@ import red.piper.wfanc.ui.theme.WfancTheme
 /**
  * Lets the user bind a [TapAction] to any of the eight touch-sensor gestures the earbuds detect
  * (see [TapGesture]), pick each side's "earbud default" preset, and toggle the [TapActionService]
- * that acts on them in the background. The earbuds can only silence a whole side, so customizing
- * any gesture hands that side over: while the service is on, the side runs
- * [AssignablePreset.NO_FUNCTION] and the service emulates its remaining default gestures. Turning
- * the service off restores each side's earbud default. Each side can also have a separate
+ * that acts on them in the background. A model with Custom presets (the WF-1000XM6) is handed only
+ * the gestures that were customized: the others keep their earbud default on the earbuds. A model
+ * without them (the WF-1000XM5) can only silence a whole side, so while the service is on the side
+ * runs [AssignablePreset.NO_FUNCTION] and the service emulates its remaining default gestures.
+ * Turning the service off restores each side's earbud default. Each side can also have a separate
  * [TapProfile.ALONE] set, used while the other earbud is in its case or disconnected.
  */
 class TapActionsActivity : ComponentActivity() {
@@ -105,7 +108,7 @@ class TapActionsActivity : ComponentActivity() {
     repository.acquire()
     lifecycleScope.launch {
       runCatching {
-        repository.refreshAssignablePresets()
+        repository.refreshTouchState()
         repository.refreshBatteryStatus()
       }
     }
@@ -205,18 +208,20 @@ private fun TapAction.labelRes(): Int =
 
 /**
  * What "Earbud default" does for [gesture] under [base]. [handedOver] marks a side the app has
- * silenced, where reactions the phone can't emulate stop working.
+ * taken gestures from, where reactions the phone can't emulate stop working unless the earbuds keep
+ * running them ([keptOnEarbuds], from a Custom preset).
  */
 @Composable
 private fun defaultActionLabel(
     gesture: TapGesture,
     base: AssignablePreset?,
     handedOver: Boolean,
+    keptOnEarbuds: Boolean,
 ): String {
   if (base == null) return stringResource(R.string.tap_action_default)
   val reaction = nativeReaction(base, gesture)
   val reactionLabel = stringResource(reaction.labelRes())
-  return if (handedOver && reaction.emulation == null) {
+  return if (handedOver && reaction.emulation == null && !keptOnEarbuds) {
     stringResource(R.string.tap_action_default_unavailable, reactionLabel)
   } else {
     stringResource(R.string.tap_action_default_with, reactionLabel)
@@ -248,8 +253,7 @@ private fun TapActionsScreen(
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  val leftPreset by repository.leftPreset.collectAsStateWithLifecycle()
-  val rightPreset by repository.rightPreset.collectAsStateWithLifecycle()
+  val touch by repository.touch.collectAsStateWithLifecycle()
   val battery by repository.battery.collectAsStateWithLifecycle()
   val aloneSide = battery.aloneSide()
   val apps = rememberLaunchableApps(context)
@@ -283,7 +287,10 @@ private fun TapActionsScreen(
         hasNotificationPermission = granted
       }
 
-  fun livePreset(side: EarbudSide) = if (side == EarbudSide.LEFT) leftPreset else rightPreset
+  fun livePreset(side: EarbudSide) = touch.preset(side)
+
+  fun keptOnEarbuds(gesture: TapGesture, base: AssignablePreset?) =
+      base != null && keepsNativeOnHandOver(gesture.side, base, gesture.kind(), touch.capability)
 
   // While custom actions are off, the earbuds (possibly changed via Sony's app) are the truth.
   fun baseFor(side: EarbudSide, profile: TapProfile): AssignablePreset? {
@@ -296,7 +303,12 @@ private fun TapActionsScreen(
   }
 
   fun sync() {
-    scope.launch { runCatching { syncEarbudPresets(repository, store, force = true) } }
+    scope.launch {
+      val applied = runCatching { syncEarbudPresets(repository, store, force = true) }.getOrNull()
+      if (applied == false) {
+        Toast.makeText(context, R.string.tap_action_not_applied, Toast.LENGTH_LONG).show()
+      }
+    }
   }
 
   fun setServiceEnabled(enabled: Boolean) {
@@ -305,10 +317,12 @@ private fun TapActionsScreen(
       for (side in EarbudSide.entries) {
         val live = livePreset(side) ?: continue
         // A live NO_FUNCTION with a stored base is most likely our own silencing whose restore
-        // failed, not the user's choice.
-        if (live != AssignablePreset.NO_FUNCTION || storedBase[TapProfile.NORMAL to side] == null) {
-          store.setBasePreset(side, TapProfile.NORMAL, live)
-        }
+        // failed, not the user's choice. A Custom preset with a saved original is ours as well.
+        val ours =
+            store.savedExtEntry(live) != null ||
+                (live == AssignablePreset.NO_FUNCTION &&
+                    storedBase[TapProfile.NORMAL to side] != null)
+        if (!ours) store.setBasePreset(side, TapProfile.NORMAL, live)
       }
       storedBase = loadBases()
       store.enabled = true
@@ -342,7 +356,9 @@ private fun TapActionsScreen(
     val handedOver = serviceEnabled && isCustomized(side, profile)
     gestures.forEachIndexed { index, gesture ->
       item(key = "${profile.name}_${gesture.name}") {
-        val defaultLabel = defaultActionLabel(gesture, baseFor(side, profile), handedOver)
+        val base = baseFor(side, profile)
+        val defaultLabel =
+            defaultActionLabel(gesture, base, handedOver, keptOnEarbuds(gesture, base))
         SegmentedListItem(
             onClick = { pickerFor = profile to gesture },
             shapes = ListItemDefaults.segmentedShapes(index = index, count = gestures.size),
@@ -517,9 +533,10 @@ private fun TapActionsScreen(
   pickerFor?.let { (profile, gesture) ->
     // Label as if the side were handed over, since picking any other action would hand it over.
     val handedOver = serviceEnabled && isCustomized(gesture.side, profile)
+    val base = baseFor(gesture.side, profile)
     ActionPickerSheet(
         current = actions.getValue(profile to gesture),
-        defaultLabel = defaultActionLabel(gesture, baseFor(gesture.side, profile), handedOver),
+        defaultLabel = defaultActionLabel(gesture, base, handedOver, keptOnEarbuds(gesture, base)),
         apps = apps,
         onDismiss = { pickerFor = null },
         onPick = { action ->

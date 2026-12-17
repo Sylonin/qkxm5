@@ -21,6 +21,10 @@
   <string name="status_connected">Connected</string>
   <string name="status_connecting">Connecting…</string>
   <string name="status_disconnected">Disconnected</string>
+  <string name="status_closed_by_earbuds">The earbuds closed the control connection</string>
+  <string name="anc_not_applied_no_earbud">No earbud is worn, so the earbuds ignored the change</string>
+  <string name="anc_not_applied_unavailable">The earbuds say noise control is not available right now</string>
+  <string name="anc_not_applied_unknown">The earbuds did not change the noise control mode</string>
   <string name="permission_rationale">Controlling the earbuds needs the Nearby devices (Bluetooth) permission.</string>
   <string name="grant_permission_button">Grant permission</string>
   <string name="add_tile_button">Add Quick Settings tile</string>
@@ -30,7 +34,8 @@
   <string name="debug_logging_subtitle">Log Bluetooth frames and tap events to logcat</string>
   <string name="tap_action_title">Custom tap actions</string>
   <string name="tap_action_enable_title">Custom tap actions</string>
-  <string name="tap_action_enable_subtitle">Runs in the background and performs the actions chosen below. Customizing a gesture hands that whole earbud over to this app.</string>
+  <string name="tap_action_enable_subtitle">Runs in the background and performs the actions chosen below. Customizing a gesture hands only that gesture over to this app on earbuds with per-gesture control (WF-1000XM6), and the whole earbud on others.</string>
+  <string name="tap_action_not_applied">The earbuds did not accept the new touch settings</string>
   <string name="tap_action_pick_app_title">Choose an app</string>
   <string name="tap_action_side_left">Left earbud</string>
   <string name="tap_action_side_right">Right earbud</string>

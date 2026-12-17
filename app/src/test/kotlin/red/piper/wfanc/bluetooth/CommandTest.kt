@@ -160,4 +160,109 @@ class CommandTest {
             .payload(),
     )
   }
+
+  private fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }
+
+  @Test
+  fun `touch capability, ext and voice assistant reads use their wire opcodes`() {
+    assertArrayEquals(bytes(0xf0, 0x03), Command.GetTouchCapability.payload())
+    assertArrayEquals(bytes(0xfa, 0x03), Command.GetTouchExtSettings.payload())
+    assertArrayEquals(bytes(0xf6, 0x04), Command.GetVoiceAssistant.payload())
+    assertEquals(MessageType.COMMAND1, Command.GetTouchCapability.messageType)
+  }
+
+  @Test
+  fun `SetTouchExtSettings writes the tested XM6 record byte for byte`() {
+    // Confirmed on a WF-1000XM6: CUSTOM2 single tap -> no function, applied and echoed as fd 03.
+    val changed =
+        Xm6Touch.originalExt()
+            .applying(
+                listOf(
+                    TouchExtChange(
+                        AssignablePreset.CUSTOM2,
+                        TouchAction.SINGLE_TAP,
+                        TouchFunction.NO_FUNCTION,
+                    )
+                )
+            )!!
+
+    assertArrayEquals(
+        bytes(
+            0xfc,
+            0x03,
+            0x03,
+            0x35,
+            0x01,
+            0x00,
+            0x02,
+            0x71,
+            0x04,
+            0x00,
+            0x02,
+            0x01,
+            0x23,
+            0x02,
+            0x24,
+            0x22,
+            0x10,
+            0x72,
+            0x04,
+            0x00,
+            0x00,
+            0x01,
+            0x23,
+            0x02,
+            0x24,
+            0x22,
+            0x10,
+        ),
+        Command.SetTouchExtSettings(changed).payload(),
+    )
+  }
+
+  @Test
+  fun `SetTouchExtSettings of an unchanged read repeats the read body under the write opcode`() {
+    val read = Xm6Touch.originalExtBytes()
+    val expected = bytes(*read).also { it[0] = 0xfc.toByte() }
+
+    assertArrayEquals(expected, Command.SetTouchExtSettings(Xm6Touch.originalExt()).payload())
+  }
+
+  @Test
+  fun `SetVoiceAssistant writes the raw setting byte`() {
+    assertArrayEquals(
+        bytes(0xf8, 0x04, 0x30),
+        Command.SetVoiceAssistant(VoiceAssistant.VOICE_RECOGNITION).payload(),
+    )
+    assertArrayEquals(
+        bytes(0xf8, 0x04, 0xff),
+        Command.SetVoiceAssistant(VoiceAssistant.OFF).payload(),
+    )
+    // A value this app does not know is written back unchanged.
+    assertArrayEquals(
+        bytes(0xf8, 0x04, 0x31),
+        Command.SetVoiceAssistant(VoiceAssistant(0x31)).payload(),
+    )
+  }
+
+  @Test
+  fun `EnableAlerts and AnswerAlert use the fixed-message alert type`() {
+    assertArrayEquals(bytes(0x94, 0x00, 0x00), Command.EnableAlerts.payload())
+    // Seen on the XM6: the question 99 00 0f 01 is answered with 98 00 0f 01.
+    assertArrayEquals(
+        bytes(0x98, 0x00, 0x0f, 0x01),
+        Command.AnswerAlert(AlertMessage.DISABLE_VOICE_ASSISTANT_SENSOR, positive = true).payload(),
+    )
+    assertArrayEquals(
+        bytes(0x98, 0x00, 0x0f, 0x00),
+        Command.AnswerAlert(AlertMessage.DISABLE_VOICE_ASSISTANT_SENSOR, positive = false)
+            .payload(),
+    )
+  }
+
+  @Test
+  fun `GetWearingStatus is a table 2 command`() {
+    assertEquals(MessageType.COMMAND2, Command.GetWearingStatus.messageType)
+    assertArrayEquals(bytes(0xf2, 0x00), Command.GetWearingStatus.payload())
+  }
 }

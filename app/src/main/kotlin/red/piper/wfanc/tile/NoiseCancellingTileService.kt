@@ -12,16 +12,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import red.piper.wfanc.R
 import red.piper.wfanc.WfancApp
 import red.piper.wfanc.bluetooth.AncMode
+import red.piper.wfanc.bluetooth.AncNotAppliedException
 import red.piper.wfanc.bluetooth.ConnectionState
 import red.piper.wfanc.bluetooth.EarbudsBatteryState
 import red.piper.wfanc.bluetooth.EarbudsRepository
 import red.piper.wfanc.bluetooth.next
 import red.piper.wfanc.ui.MainActivity
+import red.piper.wfanc.ui.messageRes
+
+/** How long the tile shows why the earbuds ignored a tap, before it shows the mode again. */
+private const val NOTICE_DURATION_MS = 3_000L
 
 /**
  * Quick Settings tile that cycles the earbuds' noise control mode on tap: Off -> Noise Cancelling
@@ -66,14 +72,29 @@ class NoiseCancellingTileService : TileService() {
     super.onClick()
     val requestedMode = (repository.ancMode.value ?: AncMode.OFF).next()
     serviceScope.launch {
-      val succeeded =
+      val failure =
           runCatching {
                 repository.setAncMode(requestedMode)
                 repository.refreshBatteryStatus() // piggyback: connection's already open
               }
-              .isSuccess
-      if (!succeeded) openApp()
+              .exceptionOrNull()
+      when (failure) {
+        null -> Unit
+        // The link works but the earbuds refused the mode: say why instead of opening the app.
+        is AncNotAppliedException -> showNotice(getString(failure.reason.messageRes()))
+        else -> openApp()
+      }
     }
+  }
+
+  /** Shows [text] as the tile subtitle for a moment, then redraws the tile from the live state. */
+  private suspend fun showNotice(text: String) {
+    qsTile?.apply {
+      subtitle = text
+      updateTile()
+    }
+    delay(NOTICE_DURATION_MS)
+    updateTile(repository.ancMode.value, repository.connectionState.value, repository.battery.value)
   }
 
   private fun updateTile(
@@ -113,8 +134,11 @@ class NoiseCancellingTileService : TileService() {
         tile.state = Tile.STATE_INACTIVE
         tile.label = getString(R.string.tile_name)
         tile.subtitle =
-            (connectionState as? ConnectionState.Failed)?.reason
-                ?: getString(R.string.tile_subtitle_disconnected)
+            when (connectionState) {
+              is ConnectionState.Failed -> connectionState.reason
+              ConnectionState.ClosedByEarbuds -> getString(R.string.status_closed_by_earbuds)
+              else -> getString(R.string.tile_subtitle_disconnected)
+            }
         tile.icon = icon(R.drawable.ic_tile_off)
       }
     }

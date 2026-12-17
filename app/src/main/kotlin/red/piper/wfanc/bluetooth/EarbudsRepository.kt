@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import java.io.IOException
 import java.util.UUID
@@ -21,9 +22,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.filterIsInstance
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -44,6 +43,27 @@ private const val IDLE_DISCONNECT_DELAY_MS = 20_000L
 private const val HANDSHAKE_TIMEOUT_MS = 8_000L
 private const val PROFILE_PROXY_TIMEOUT_MS = 2_000L
 
+/** A cached NC/ASM record older than this is read again before [EarbudsRepository.setAncMode]. */
+private const val NC_ASM_STALE_MS = 5_000L
+
+/**
+ * How often [EarbudsRepository.setAncMode] reads the mode back, and how long it waits between
+ * reads, before it decides the earbuds did not apply it.
+ */
+private const val ANC_READBACK_ATTEMPTS = 3
+private const val ANC_READBACK_INTERVAL_MS = 400L
+
+/** Support function types (libmdr `v2::t1::FunctionType`) that gate optional handshake steps. */
+private const val FUNCTION_ALERT: Byte = 0x90.toByte()
+private const val FUNCTION_TIME_SERIES_LOG: Byte = 0xc2.toByte()
+private const val FUNCTION_PLAYBACK_BY_WEARING: Byte = 0xf1.toByte()
+private const val FUNCTION_ASSIGNABLE_SETTING: Byte = 0xf3.toByte()
+private const val FUNCTION_VOICE_ASSISTANT_SETTING: Byte = 0xf4.toByte()
+private const val FUNCTION_WEARING_STATUS_DETECTOR: Byte = 0xf6.toByte()
+
+private const val REASON_LE_AUDIO =
+    "The earbuds switched control to LE Audio, which this app does not support"
+
 /**
  * How long to hold off retrying a connection after it fails. Without this, every time the user
  * merely *views* Quick Settings (or an activity comes to the foreground) while the earbuds are
@@ -61,6 +81,13 @@ sealed interface ConnectionState {
   data object Connecting : ConnectionState
 
   data object Connected : ConnectionState
+
+  /**
+   * The earbuds closed the control channel themselves (`49 0f`, "disconnecting"), for example
+   * because they went into the case. This is not a failure, and the app does not reopen the channel
+   * until the Bluetooth link comes back or the user acts.
+   */
+  data object ClosedByEarbuds : ConnectionState
 
   data class Failed(val reason: String) : ConnectionState
 }
@@ -114,11 +141,33 @@ class EarbudsRepository(private val appContext: Context) {
   /** Physical touch-sensor gestures as they're detected; see [Payload.TapTriggered]. */
   val tapEvents: SharedFlow<TapGesture> = _tapEvents.asSharedFlow()
 
-  private val _leftPreset = MutableStateFlow<AssignablePreset?>(null)
-  val leftPreset: StateFlow<AssignablePreset?> = _leftPreset.asStateFlow()
+  private val touchController = TouchSettingsController(scope)
 
-  private val _rightPreset = MutableStateFlow<AssignablePreset?>(null)
-  val rightPreset: StateFlow<AssignablePreset?> = _rightPreset.asStateFlow()
+  /**
+   * What the earbuds run on their touch sensors right now: live presets, per-gesture functions, the
+   * capability and the voice assistant setting. Reset when a session starts; `null` fields are
+   * unknown. Only the earbuds' own replies and notifies change it.
+   */
+  val touch: StateFlow<TouchState> = touchController.state
+
+  private val _wearing = MutableStateFlow(WearState.UNKNOWN)
+
+  /** Which earbuds are in an ear, from the Table 2 wearing status and the `0xc9` wear events. */
+  val wearing: StateFlow<WearState> = _wearing.asStateFlow()
+
+  private val _ancAvailable = MutableStateFlow<Boolean?>(null)
+
+  /** Whether the earbuds say noise control can be used now (`65`); `null` until they say so. */
+  val ancAvailable: StateFlow<Boolean?> = _ancAvailable.asStateFlow()
+
+  private val _sessionLost = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+  /**
+   * Emits when an open control channel ended with an error (not on a clean close, an idle close or
+   * a notice from the earbuds). The tap action service uses it to reopen the channel while the
+   * Bluetooth link is still up.
+   */
+  val sessionLost: SharedFlow<Unit> = _sessionLost.asSharedFlow()
 
   private val _batteryReports = MutableSharedFlow<EarbudsBatteryState>(extraBufferCapacity = 4)
   /**
@@ -153,6 +202,8 @@ class EarbudsRepository(private val appContext: Context) {
     }
   }
 
+  private fun hasLease(): Boolean = synchronized(leaseLock) { leaseCount > 0 }
+
   /**
    * Acquires a lease and kicks off a background refresh so a newly visible screen or tile doesn't
    * show stale cached state; used by every [acquire] call site instead of duplicating the
@@ -164,26 +215,69 @@ class EarbudsRepository(private val appContext: Context) {
   }
 
   /**
-   * Sets the ANC mode; always attempts a connection even during the failure cooldown, since this
-   * only runs off an explicit tap rather than an ambient/repeated trigger. The earbuds replace the
-   * whole NC/ASM record, so the other fields (ambient level, focus on voice, the XM6's Auto Ambient
-   * Sound) are resent as last reported, reading them first if nothing has been reported yet.
+   * Sets the ANC mode and confirms it from the earbuds. It always attempts a connection even during
+   * the failure cooldown, since this only runs off an explicit tap rather than an ambient/repeated
+   * trigger.
+   *
+   * The earbuds replace the whole NC/ASM record, so the other fields (ambient level, focus on
+   * voice, the XM6's Auto Ambient Sound) are resent as last reported; a record that is missing or
+   * older than [NC_ASM_STALE_MS] is read first. After the write the mode is read back. The
+   * WF-1000XM6 drops the write while no earbud is worn, so [ancMode] shows what the earbuds report
+   * and nothing is assumed.
+   *
+   * @throws AncNotAppliedException if the earbuds still run another mode after the read-back; its
+   *   `reason` comes from [wearing] and [ancAvailable].
    */
   suspend fun setAncMode(mode: AncMode) =
       withContext(Dispatchers.IO) {
         val session = ensureConnected(force = true)
-        val current =
-            session.ncAsmSettings
-                ?: session.connection
-                    .request<Payload.AncStatus>(Command.GetAncStatus(session.ncAsmType)) {
-                      it.type == session.ncAsmType
-                    }
-                    .settings
+        val current = session.ncAsmSettings?.takeIf { !session.ncAsmIsStale() } ?: readAnc(session)
         session.connection.send(Command.SetAnc(session.ncAsmType, current.copy(mode = mode)))
-        _ancMode.value = mode // optimistic; reconciled once the status confirmation below arrives
-        runCatching { session.connection.send(Command.GetAncStatus(session.ncAsmType)) }
-            .onFailure { Log.w(TAG, "failed to confirm ANC status after set", it) }
+        val actual = confirmAncMode(session, mode)
+        if (actual != mode) {
+          val wearing = readWearing(session) ?: _wearing.value
+          val reason = ancNotAppliedReason(wearing, _ancAvailable.value)
+          Log.w(TAG, "NC/ASM write not applied: wanted $mode, earbuds run $actual ($reason)")
+          throw AncNotAppliedException(mode, actual, reason)
+        }
       }
+
+  /** Reads the mode until it is [requested] or the attempts run out; returns the last mode read. */
+  private suspend fun confirmAncMode(session: Session, requested: AncMode): AncMode? {
+    var actual: AncMode? = null
+    for (attempt in 0 until ANC_READBACK_ATTEMPTS) {
+      if (attempt > 0) delay(ANC_READBACK_INTERVAL_MS)
+      actual =
+          try {
+            readAnc(session).mode
+          } catch (e: IOException) {
+            Log.w(TAG, "failed to read the NC/ASM mode back", e)
+            actual
+          }
+      if (actual == requested) break
+    }
+    return actual
+  }
+
+  /** Reads the model's NC/ASM record and records it. */
+  private suspend fun readAnc(session: Session): NcAsmSettings {
+    val type = session.ncAsmType
+    val status =
+        session.connection.request<Payload.AncStatus>(Command.GetAncStatus(type)) {
+          it.type == type
+        }
+    recordAnc(session, status.settings)
+    return status.settings
+  }
+
+  private fun recordAnc(session: Session, settings: NcAsmSettings) {
+    session.ncAsmSettings = settings
+    session.ncAsmReportedAtMs = SystemClock.elapsedRealtime()
+    _ancMode.value = settings.mode
+  }
+
+  private fun Session.ncAsmIsStale(): Boolean =
+      SystemClock.elapsedRealtime() - ncAsmReportedAtMs > NC_ASM_STALE_MS
 
   suspend fun refreshAncStatus() =
       withContext(Dispatchers.IO) {
@@ -217,39 +311,60 @@ class EarbudsRepository(private val appContext: Context) {
   }
 
   /**
-   * Writes both sides' touch-sensor presets. Both sides share one wire record
-   * ([Command.SetAssignablePresets]), so callers must pass both intended values; the only caller,
-   * `syncEarbudPresets`, reads the live record first via [refreshAssignablePresets].
+   * Fills what [touch] does not know yet: the live presets always, and the capability, the
+   * per-gesture functions and the voice assistant setting once per session on models that list the
+   * functions. A part the earbuds do not answer stays unknown.
    */
-  suspend fun setAssignablePresets(left: AssignablePreset, right: AssignablePreset) =
+  suspend fun refreshTouchState(force: Boolean = false) =
       withContext(Dispatchers.IO) {
-        ensureConnected(force = true).connection.send(Command.SetAssignablePresets(left, right))
-        _leftPreset.value = left
-        _rightPreset.value = right
-      }
-
-  suspend fun refreshAssignablePresets(force: Boolean = false) =
-      withContext(Dispatchers.IO) {
-        val status =
-            ensureConnected(force)
-                .connection
-                .request<Payload.AssignablePresetsStatus>(Command.GetAssignablePresets)
-        _leftPreset.value = status.left
-        _rightPreset.value = status.right
+        val session = ensureConnected(force)
+        touchController.refresh(
+            session.connection,
+            capabilitySupported = FUNCTION_ASSIGNABLE_SETTING in session.functions,
+            voiceAssistantSupported = FUNCTION_VOICE_ASSISTANT_SETTING in session.functions,
+        )
       }
 
   /**
-   * Sends [command] and waits for the first reply of type [T] that [accept] takes. [onSubscription]
-   * sends the request only once a collector is attached, so the reply can't arrive and be dropped
-   * before we start listening for it.
+   * Makes the earbuds run [target] and returns what they report afterwards; see
+   * [TouchSettingsController.apply]. Always attempts a connection, like [setAncMode], since it
+   * follows a settings change or a link-up.
    */
-  private suspend inline fun <reified T : Payload> EarbudsConnection.request(
-      command: Command,
-      crossinline accept: (T) -> Boolean = { true },
-  ): T =
-      withTimeout(HANDSHAKE_TIMEOUT_MS) {
-        payloads.onSubscription { send(command) }.filterIsInstance<T>().first { accept(it) }
+  suspend fun applyTouchTarget(
+      target: TouchTarget,
+      memory: TouchMemory,
+  ): TouchApplyResult =
+      withContext(Dispatchers.IO) {
+        val session = ensureConnected(force = true)
+        touchController.apply(session.connection, target, memory)
       }
+
+  /**
+   * True if a supported earbud has an audio link (A2DP or HFP) up. The control channel can only
+   * open then, so a service that wants to reopen a lost channel asks first.
+   */
+  @Suppress("MissingPermission") // gated on hasBluetoothConnectPermission() below
+  suspend fun isLinkUp(): Boolean {
+    if (!appContext.hasBluetoothConnectPermission()) return false
+    val adapter = appContext.getSystemService(BluetoothManager::class.java)?.adapter ?: return false
+    if (!adapter.isEnabled) return false
+    return (connectedDevices(adapter, BluetoothProfile.A2DP) +
+            connectedDevices(adapter, BluetoothProfile.HEADSET))
+        .any { it.isSupportedEarbuds() }
+  }
+
+  /** Reads which earbuds are worn; `null` if the model does not offer it or does not answer. */
+  private suspend fun readWearing(session: Session): WearState? {
+    if (!session.wearingReadable) return null
+    return try {
+      session.connection.request<Payload.WearingStatus>(Command.GetWearingStatus).state.also {
+        _wearing.value = it
+      }
+    } catch (e: IOException) {
+      Log.w(TAG, "failed to read the wearing status", e)
+      null
+    }
+  }
 
   @Suppress("MissingPermission") // gated on hasBluetoothConnectPermission() below
   private suspend fun ensureConnected(force: Boolean = false): Session = connectionMutex.withLock {
@@ -289,7 +404,7 @@ class EarbudsRepository(private val appContext: Context) {
                   it.connect()
                 }
               }
-          EarbudsConnection(socket)
+          EarbudsConnection.over(socket)
         } catch (e: IOException) {
           _connectionState.value =
               ConnectionState.Failed(e.message ?: "couldn't open Bluetooth socket")
@@ -297,24 +412,35 @@ class EarbudsRepository(private val appContext: Context) {
           throw e
         }
 
-    val ncAsmType =
+    val handshake =
         try {
-          withTimeout(HANDSHAKE_TIMEOUT_MS) {
-            newConnection.send(Command.Init)
-            val functions =
-                newConnection.request<Payload.SupportedFunctions>(Command.GetSupportFunctions)
-            newConnection.send(Command.EnableTapTelemetry)
-            NcAsmType.fromSupportedFunctions(functions.functionTypes)
-          }
+          withTimeout(HANDSHAKE_TIMEOUT_MS) { performHandshake(newConnection) }
         } catch (e: Exception) {
           newConnection.close()
           _connectionState.value = ConnectionState.Failed(e.message ?: "handshake failed")
           lastConnectFailureAtMs = System.currentTimeMillis()
           throw e
         }
-    Log.i(TAG, "connected to ${device.name}, NC/ASM record $ncAsmType")
+    val ncAsmType = NcAsmType.fromSupportedFunctions(handshake.functions)
+    Log.i(
+        TAG,
+        "connected to ${device.name}, protocol 0x%08x, NC/ASM record $ncAsmType"
+            .format(handshake.init.protocolVersion),
+    )
 
-    val newSession = Session(newConnection, ncAsmType)
+    val newSession =
+        Session(
+            connection = newConnection,
+            ncAsmType = ncAsmType,
+            functions = handshake.functions,
+            wearingReadable =
+                handshake.init.table2 &&
+                    (FUNCTION_WEARING_STATUS_DETECTOR in handshake.functions ||
+                        FUNCTION_PLAYBACK_BY_WEARING in handshake.functions),
+        )
+    touchController.reset()
+    _wearing.value = WearState.UNKNOWN
+    _ancAvailable.value = null
     // UNDISPATCHED subscribes before launch returns, so no reply to a caller's next command is
     // lost; frames the earbuds pushed during the handshake aren't needed.
     val payloadsJob =
@@ -324,7 +450,45 @@ class EarbudsRepository(private val appContext: Context) {
     session = newSession
     lastConnectFailureAtMs = 0L
     _connectionState.value = ConnectionState.Connected
+    launchInitialReads(newSession)
     newSession
+  }
+
+  private class Handshake(val init: Payload.InitReply, val functions: Set<Byte>)
+
+  /**
+   * Init, then the support list, then the optional switches the list allows. Sound Connect sends
+   * `0xc9` telemetry and alert enables only to models that list them; so do we.
+   */
+  private suspend fun performHandshake(connection: EarbudsConnection): Handshake {
+    val init = connection.request<Payload.InitReply>(Command.Init, HANDSHAKE_TIMEOUT_MS)
+    if (!init.table1) throw IOException("the earbuds do not support the Table 1 protocol")
+    val functions =
+        connection
+            .request<Payload.SupportedFunctions>(Command.GetSupportFunctions, HANDSHAKE_TIMEOUT_MS)
+            .functionTypes
+    if (FUNCTION_TIME_SERIES_LOG in functions) connection.send(Command.EnableTapTelemetry)
+    if (FUNCTION_ALERT in functions) connection.send(Command.EnableAlerts)
+    return Handshake(init, functions)
+  }
+
+  /**
+   * Reads the touch state and the wearing status in the background, so a screen that opens later
+   * finds them. Failures are logged; every part reads again when something asks for it.
+   */
+  private fun launchInitialReads(target: Session) {
+    scope.launch {
+      try {
+        touchController.refresh(
+            target.connection,
+            capabilitySupported = FUNCTION_ASSIGNABLE_SETTING in target.functions,
+            voiceAssistantSupported = FUNCTION_VOICE_ASSISTANT_SETTING in target.functions,
+        )
+      } catch (e: IOException) {
+        Log.w(TAG, "initial touch read failed", e)
+      }
+      readWearing(target)
+    }
   }
 
   private fun watchForDisconnect(target: Session, payloadsJob: Job) {
@@ -335,14 +499,21 @@ class EarbudsRepository(private val appContext: Context) {
       connectionMutex.withLock {
         if (session === target) {
           session = null
+          val endState = target.endState
           _connectionState.value =
-              if (cause == null) {
-                ConnectionState.Disconnected
-              } else {
-                // An error mid-session (vs. our own clean idle-timeout close) suggests the
-                // peer may be unreachable; back off the next passive reconnect attempt too.
-                lastConnectFailureAtMs = System.currentTimeMillis()
-                ConnectionState.Failed(cause.message ?: "connection lost")
+              when {
+                endState != null -> {
+                  lastConnectFailureAtMs = System.currentTimeMillis()
+                  endState
+                }
+                cause == null -> ConnectionState.Disconnected
+                else -> {
+                  // An error mid-session (vs. our own clean idle-timeout close) suggests the
+                  // peer may be unreachable; back off the next passive reconnect attempt too.
+                  lastConnectFailureAtMs = System.currentTimeMillis()
+                  _sessionLost.tryEmit(Unit)
+                  ConnectionState.Failed(cause.message ?: "connection lost")
+                }
               }
         }
       }
@@ -354,20 +525,62 @@ class EarbudsRepository(private val appContext: Context) {
       DebugLog.d(TAG) { "payload received: $payload" }
       when (payload) {
         is Payload.AncStatus ->
-            if (payload.type == session.ncAsmType) {
-              session.ncAsmSettings = payload.settings
-              _ancMode.value = payload.settings.mode
-            }
+            if (payload.type == session.ncAsmType) recordAnc(session, payload.settings)
+        is Payload.AncAvailability ->
+            if (payload.type == session.ncAsmType) _ancAvailable.value = payload.available
         is Payload.BatteryLevel -> updateBattery(payload.info)
         is Payload.TapTriggered -> _tapEvents.emit(payload.gesture)
-        is Payload.AssignablePresetsStatus -> {
-          _leftPreset.value = payload.left
-          _rightPreset.value = payload.right
-        }
+        is Payload.WearEvent -> onWearEvent(session, payload)
+        is Payload.WearingStatus -> _wearing.value = payload.state
+        Payload.ControlChannelClosing -> endSession(session, ConnectionState.ClosedByEarbuds)
+        is Payload.ControlTransportSwitch -> onTransportSwitch(session, payload)
+        is Payload.TouchCapabilityStatus,
+        is Payload.AssignablePresetsStatus,
+        is Payload.TouchExtStatus,
+        is Payload.VoiceAssistantStatus,
+        is Payload.AlertNotified -> touchController.onPayload(session.connection, payload)
         is Payload.SupportedFunctions,
-        Payload.InitReply -> Unit
+        is Payload.InitReply -> Unit
       }
     }
+  }
+
+  /**
+   * A wear event gives one side at once; the Table 2 status is read right after to confirm, as
+   * libmdr does (it logs the same `unitWear`/`unitRemove` records and re-reads the status).
+   */
+  private fun onWearEvent(session: Session, event: Payload.WearEvent) {
+    event.side?.let { side -> _wearing.update { it.with(side, event.worn) } }
+    scope.launch { readWearing(session) }
+  }
+
+  /**
+   * The earbuds asked for another control transport. SPP is what this app uses, so it reopens at
+   * once if anything wants the connection; LE Audio (GATT) is not supported and is reported.
+   */
+  private fun onTransportSwitch(session: Session, notice: Payload.ControlTransportSwitch) {
+    Log.i(TAG, "the earbuds ask for ${notice.transport} control at ${notice.address}")
+    when (notice.transport) {
+      ControlTransport.SPP -> {
+        endSession(session, ConnectionState.Disconnected)
+        if (hasLease()) {
+          scope.launch {
+            try {
+              ensureConnected(force = true)
+            } catch (e: IOException) {
+              Log.w(TAG, "could not reopen the control channel after a switch request", e)
+            }
+          }
+        }
+      }
+      ControlTransport.BLE_GATT -> endSession(session, ConnectionState.Failed(REASON_LE_AUDIO))
+    }
+  }
+
+  /** Closes [target] on purpose; [state] replaces what a plain close would publish. */
+  private fun endSession(target: Session, state: ConnectionState) {
+    target.endState = state
+    target.connection.close()
   }
 
   private fun updateBattery(info: EarbudsBattery) {
@@ -419,11 +632,25 @@ class EarbudsRepository(private val appContext: Context) {
           }
           .orEmpty()
 
-  /** One open control channel and the NC/ASM record its handshake chose for the connected model. */
-  private class Session(val connection: EarbudsConnection, val ncAsmType: NcAsmType) {
+  /**
+   * One open control channel with what its handshake learnt: the NC/ASM record the model uses, the
+   * support function list and whether the Table 2 wearing status can be read.
+   */
+  private class Session(
+      val connection: EarbudsConnection,
+      val ncAsmType: NcAsmType,
+      val functions: Set<Byte>,
+      val wearingReadable: Boolean,
+  ) {
     /**
      * The model's NC/ASM record as last reported on this channel; [setAncMode] resends its fields.
      */
     @Volatile var ncAsmSettings: NcAsmSettings? = null
+
+    /** When [ncAsmSettings] was last reported, in [SystemClock.elapsedRealtime] milliseconds. */
+    @Volatile var ncAsmReportedAtMs = 0L
+
+    /** Set when the app closes the channel on purpose; replaces the state a plain close shows. */
+    @Volatile var endState: ConnectionState? = null
   }
 }

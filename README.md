@@ -55,7 +55,7 @@ red.piper.wfanc/
 ├── bluetooth/
 │   ├── Framing.kt                byte-stuffed frame encode/decode + checksum
 │   ├── Command.kt / Payload.kt   protocol opcodes/payload layouts, AncMode, BatteryType
-│   ├── EarbudsConnection.kt      owns one BluetoothSocket; send-and-await-ack, auto-ack inbound frames
+│   ├── EarbudsConnection.kt      owns one transport; send waits for the ACK and resends, inbound frames are ACKed before parsing
 │   └── EarbudsRepository.kt      lease-counted connection lifecycle, StateFlow<ConnectionState/AncMode/Battery>
 ├── tile/NoiseCancellingTileService.kt   the Quick Settings tile
 └── ui/
@@ -119,8 +119,11 @@ Quick Settings tile is visible or an activity is in the foreground.
 
 With custom tap actions on, `TapActionService` is a foreground service holding the socket open. A
 boot receiver (`TapActionBootReceiver`) restarts it after a reboot or app update. It reconnects
-only when the earbuds' Bluetooth link comes up (`ACTION_ACL_CONNECTED`), trying at most three
-times, 2s, 5s, and 10s after the link event. Its ongoing notification shows battery levels and
+only when the earbuds' Bluetooth link comes up (`ACTION_ACL_CONNECTED`), or when an open session
+ends on an error while the link is still up. It tries at most five times, 2s, 5s, 10s, 30s and 60s
+apart, then waits for the next link event: an endless retry could reset the connection of the
+phone or computer the earbuds are shared with. If the earbuds close the control channel
+themselves, the service does not reconnect. Its ongoing notification shows battery levels and
 changes only when the shown text would. The optional "Show battery when earbuds connect" alert
 reuses the same connect event, reads the battery once, and appears at most once per five minutes.
 Its "Show as status bar chip" sub-toggle requests an Android 16 Live Update, so the levels also
@@ -156,9 +159,10 @@ action rather than an ambient one.
   Material-library concept); day/night is done the native way via `res/values` +
   `res/values-night` theme parents (`android:Theme.DeviceDefault.Light.*` /
   `android:Theme.DeviceDefault.*`).
-- ANC mode changes are applied optimistically (the tile/UI update immediately on tap) and
-  reconciled by a follow-up `GetAncStatus` query; if the earbuds reject the change for some
-  reason the displayed mode will correct itself within about a second.
+- ANC mode changes are never shown before the earbuds confirm them. After a tap the app reads the
+  mode back (up to three times, 400 ms apart). If the earbuds kept the old mode, the app and the
+  tile say why. The WF-1000XM6 does this when no earbud is worn. With one earbud worn it switches
+  itself to Ambient Sound, but it still accepts a request for Noise Cancelling.
 - **The tile never uses `Tile.STATE_UNAVAILABLE`.** Android makes unavailable tiles non-clickable
   at the system level. An earlier version set that state whenever `ConnectionState` wasn't
   `Connected`, which — combined with real earbud hardware dropping the idle RFCOMM link
@@ -166,14 +170,25 @@ action rather than an ambient one.
   `BatteryInfoActivity` as the only remaining way to force a reconnect. Disconnected/connecting/
   failed states now all map to `STATE_INACTIVE`, so a tap can always retry the connection (` onClick()` already lazily reconnects via `EarbudsRepository.ensureConnected()` and falls back
   to opening the app if that fails).
-- **Customizing an earbud turns off some of its built-in gestures.** The earbuds can only silence
-  a whole side, so the app silences a customized side and performs its remaining default gestures
-  itself. It cannot do this for Quick Attention, Quick Access, or the rapid-tap (4 or more taps)
-  volume change: a silenced side reports nothing for rapid taps, and no other earbud setting keeps
-  them working. The tap-actions screen marks these as off while the side is customized.
-- **WF-1000XM6 support has not been tested on the earbuds yet.** The noise-control record, the
-  battery records and the function list match a real XM6 capture. The touch-sensor gesture
-  reports and the accepted touch-sensor settings are assumed to match the XM5.
+- **Customizing a gesture can turn off other built-in gestures.** The WF-1000XM6 has a Custom
+  touch setting for each earbud in which every gesture can be switched off on its own. The app
+  uses it, so only the gestures you customize are taken over, and the others keep their earbud
+  default where the Custom setting offers it. A side whose Custom setting you changed in Sound
+  Connect keeps those gestures: the app saves your entry before it first changes it and writes it
+  back when custom actions are turned off. The WF-1000XM5 has no such setting. There the earbuds
+  can only silence a whole side, so the app silences a customized side and performs its remaining
+  default gestures itself. It cannot do this for Quick Attention, Quick Access, or the rapid-tap
+  (4 or more taps) volume change: a silenced side reports nothing for rapid taps. The tap-actions
+  screen marks what is off while the side is customized.
+- **The WF-1000XM6 asks a question when no earbud is on Playback Control.** It then turns its voice
+  assistant off. The app answers yes to that question only while its own touch-settings change is
+  running, remembers the previous voice assistant setting, and turns it back on when an earbud is
+  on Playback Control again.
+- **Only a few WF-1000XM6 behaviours are confirmed on the earbuds.** The noise-control record, the
+  battery records, the function list, touch presets, Custom settings, alerts and the wear status
+  match what a real XM6 sent. The hold gesture names and the rapid-tap volume reports are assumed
+  to match the XM5. The app does not use the earbuds' Bluetooth LE control channel, so an earbud
+  that asks to switch to it shows as unsupported.
 
 ## Verification
 

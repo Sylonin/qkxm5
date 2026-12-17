@@ -8,6 +8,14 @@ private const val NC_ASM_VALUE_CHANGED: Byte = 0x01
 private const val OPCODE_GET_BATTERY_STATUS: Byte = 0x22
 private const val OPCODE_ASSIGNABLE_SETTINGS_GET: Byte = 0xf6.toByte()
 private const val OPCODE_ASSIGNABLE_SETTINGS_SET: Byte = 0xf8.toByte()
+private const val OPCODE_TOUCH_CAPABILITY_GET: Byte = 0xf0.toByte()
+private const val OPCODE_TOUCH_EXT_GET: Byte = 0xfa.toByte()
+private const val OPCODE_TOUCH_EXT_SET: Byte = 0xfc.toByte()
+private const val OPCODE_ALERT_SET_STATUS: Byte = 0x94.toByte()
+private const val OPCODE_ALERT_SET_PARAM: Byte = 0x98.toByte()
+private const val ALERT_TYPE_FIXED_MESSAGE: Byte = 0x00
+private const val OPCODE_WEARING_STATUS_GET: Byte = 0xf2.toByte()
+private const val WEARING_STATUS_CHECKER: Byte = 0x00
 private const val OPCODE_LOG_SET_STATUS: Byte = 0xc4.toByte()
 private const val LOG_TYPE_TIME_SERIES_OPERATION_LOG: Byte = 0x01
 private const val ENABLE: Byte = 0x00
@@ -25,6 +33,9 @@ private const val ENABLE: Byte = 0x00
  */
 internal const val ASSIGNABLE_SETTINGS_PARAM_ID: Byte = 0x03
 
+/** The "table1 system" param id of the voice assistant setting (libmdr `SystemInquiredType`). */
+internal const val VOICE_ASSISTANT_PARAM_ID: Byte = 0x04
+
 /**
  * A command the phone can send to the earbuds over the Sony V2 protocol. Opcodes and wire layouts
  * are taken from https://github.com/usering-around/sony-wf1000xm5-controller
@@ -35,7 +46,10 @@ sealed interface Command {
 
   fun payload(): ByteArray
 
-  /** Handshake sent immediately after opening the socket; must be ack'd before anything else. */
+  /**
+   * Handshake sent immediately after opening the socket; must be ack'd before anything else.
+   * Answered by [Payload.InitReply].
+   */
   data object Init : Command {
     override val messageType = MessageType.COMMAND1
 
@@ -154,6 +168,112 @@ sealed interface Command {
             left.byteValue,
             right.byteValue,
         )
+  }
+
+  /**
+   * Asks what each touch sensor can be bound to; answered by [Payload.TouchCapabilityStatus].
+   * `[0xf0, 0x03]` is libmdr's `SystemGetCapability` with type ASSIGNABLE_SETTINGS (0x03); Sound
+   * Connect sends it only when support function 0xF3 is listed.
+   */
+  data object GetTouchCapability : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() = byteArrayOf(OPCODE_TOUCH_CAPABILITY_GET, ASSIGNABLE_SETTINGS_PARAM_ID)
+  }
+
+  /**
+   * Reads the per-gesture functions of every preset; answered by [Payload.TouchExtStatus]. `[0xfa,
+   * 0x03]` is libmdr's `SystemGetExtParam` with type ASSIGNABLE_SETTINGS.
+   */
+  data object GetTouchExtSettings : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() = byteArrayOf(OPCODE_TOUCH_EXT_GET, ASSIGNABLE_SETTINGS_PARAM_ID)
+  }
+
+  /**
+   * Replaces the per-gesture functions of every preset listed in [settings]. Layout `[0xfc, 0x03,
+   * nPresets, (preset, nPairs, (action, function) x nPairs) x nPresets]`, libmdr's
+   * `SystemSetExtParamAssignableSettings`. Confirmed on a WF-1000XM6, which echoes the stored list
+   * as `0xfd 0x03`. Send the full list read with [GetTouchExtSettings] and change only what is
+   * needed.
+   */
+  data class SetTouchExtSettings(val settings: TouchExtSettings) : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload(): ByteArray {
+      val out = ArrayList<Byte>()
+      out.add(OPCODE_TOUCH_EXT_SET)
+      out.add(ASSIGNABLE_SETTINGS_PARAM_ID)
+      out.add(settings.presets.size.toByte())
+      for (preset in settings.presets) {
+        out.add(preset.preset.byteValue)
+        out.add(preset.actions.size.toByte())
+        for (entry in preset.actions) {
+          out.add(entry.action.byteValue)
+          out.add(entry.function.byteValue)
+        }
+      }
+      return out.toByteArray()
+    }
+  }
+
+  /** Reads the voice assistant setting; answered by [Payload.VoiceAssistantStatus]. */
+  data object GetVoiceAssistant : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() = byteArrayOf(OPCODE_ASSIGNABLE_SETTINGS_GET, VOICE_ASSISTANT_PARAM_ID)
+  }
+
+  /**
+   * Writes the voice assistant setting. `[0xf8, 0x04, value]`; confirmed on a WF-1000XM6, where
+   * `0x30` turned the assistant back on after it was switched off (`0xff`).
+   */
+  data class SetVoiceAssistant(val value: VoiceAssistant) : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() =
+        byteArrayOf(OPCODE_ASSIGNABLE_SETTINGS_SET, VOICE_ASSISTANT_PARAM_ID, value.byteValue)
+  }
+
+  /**
+   * Turns on the earbuds' fixed-message alerts, which they send as [Payload.AlertNotified]. Without
+   * it the WF-1000XM6 silently refuses a preset pair it would otherwise ask about. `[0x94, 0x00,
+   * ENABLE]`, libmdr's `AlertSetStatusFixedMessage`; Sound Connect sends it after connecting when
+   * support function 0x90 is listed.
+   */
+  data object EnableAlerts : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() = byteArrayOf(OPCODE_ALERT_SET_STATUS, ALERT_TYPE_FIXED_MESSAGE, ENABLE)
+  }
+
+  /**
+   * Answers a [Payload.AlertNotified] that asks a question. [alert] is the alert's message type.
+   * `[0x98, 0x00, alert, action]` with action 0x01 POSITIVE or 0x00 NEGATIVE, libmdr's
+   * `AlertSetParamFixedMessage`.
+   */
+  data class AnswerAlert(val alert: Int, val positive: Boolean) : Command {
+    override val messageType = MessageType.COMMAND1
+
+    override fun payload() =
+        byteArrayOf(
+            OPCODE_ALERT_SET_PARAM,
+            ALERT_TYPE_FIXED_MESSAGE,
+            alert.toByte(),
+            if (positive) 0x01 else 0x00,
+        )
+  }
+
+  /**
+   * Asks whether each earbud is worn; answered by [Payload.WearingStatus] on
+   * [MessageType.COMMAND2]. `[0xf2, 0x00]` is libmdr's Table 2 `WEARING_STATUS_CHECKER` get; a real
+   * WF-1000XM6 answers `[0xf3, 0x00, code]`.
+   */
+  data object GetWearingStatus : Command {
+    override val messageType = MessageType.COMMAND2
+
+    override fun payload() = byteArrayOf(OPCODE_WEARING_STATUS_GET, WEARING_STATUS_CHECKER)
   }
 }
 

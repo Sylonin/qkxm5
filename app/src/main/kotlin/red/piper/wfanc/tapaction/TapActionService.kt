@@ -6,7 +6,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothDevice
-import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -21,6 +20,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,20 +60,23 @@ private const val BATTERY_REPORT_WAIT_MS = 5_000L
 private const val CONNECT_ALERT_MIN_INTERVAL_MS = 5 * 60_000L
 
 /**
- * Delays before each control-channel attempt after the earbuds' Bluetooth link comes up. The SPP
- * service isn't always accepting yet the instant ACL connects; the list is bounded so an earbud
- * that never offers it costs three attempts, not a retry loop.
+ * Delays before each control-channel attempt after the earbuds' Bluetooth link comes up or an open
+ * channel was lost. The SPP service isn't always accepting yet the instant ACL connects, and the
+ * earbuds serve one control client at a time, so a client that retries without end can reset the
+ * channel of the user's other device. The list is bounded: after the last attempt the service waits
+ * for the next link-up instead of retrying.
  */
-private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
+private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 30_000L, 60_000L)
 
 /**
  * Foreground service that holds a permanent lease on [EarbudsRepository] -- keeping its Bluetooth
  * connection, and therefore [EarbudsRepository.tapEvents], alive independent of any visible
  * activity or quick-settings tile -- and performs the [TapAction] that [TapActionStore] has
- * configured for each physical gesture as it's detected. A side with any customized gesture is
- * silenced on the earbuds, so this service also emulates that side's remaining earbud-default
- * gestures, and it resyncs the presets ([syncEarbudPresets]) on every (re)connect. It also switches
- * a side to its [TapProfile.ALONE] profile while that side is the only earbud connected.
+ * configured for each physical gesture as it's detected. The earbuds are handed only the gestures
+ * the user customised where the model allows (see [computeTouchTarget]); a gesture the earbuds
+ * already reacted to is left alone ([decideGesture]), and the service emulates the earbud-default
+ * gestures it silenced. It resyncs the presets ([syncEarbudPresets]) on every (re)connect. It also
+ * switches a side to its [TapProfile.ALONE] profile while that side is the only earbud connected.
  *
  * Its ongoing notification shows both earbuds' battery levels, and, if
  * [TapActionStore.connectBatteryAlert] is on, a short heads-up notification shows them each time
@@ -83,7 +87,14 @@ private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
  * [TapActionBootReceiver] if that switch is on.
  */
 class TapActionService : Service() {
-  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  // An uncaught exception in a child would otherwise crash the process, or end a collector for
+  // good.
+  private val serviceScope =
+      CoroutineScope(
+          SupervisorJob() +
+              Dispatchers.Main.immediate +
+              CoroutineExceptionHandler { _, e -> Log.e(TAG, "uncaught error in the service", e) }
+      )
   private var collectJob: Job? = null
   private var syncJob: Job? = null
 
@@ -98,7 +109,13 @@ class TapActionService : Service() {
   private var lastConnectAlertAt = 0L
   private var aclReceiverRegistered = false
 
-  /** Reconnects the control channel when the earbuds' Bluetooth link comes back. */
+  /** Whether the earbuds' Bluetooth link is up, kept by the ACL receiver. */
+  private var linkUp = false
+
+  /**
+   * Reconnects the control channel when the earbuds' Bluetooth link comes back, and stops trying
+   * when it goes down.
+   */
   private val aclReceiver =
       object : BroadcastReceiver() {
         @Suppress("MissingPermission") // BLUETOOTH_CONNECT is required to receive this broadcast
@@ -111,7 +128,13 @@ class TapActionService : Service() {
               )
           if (device?.isSupportedEarbuds() != true) return
           reconnectJob?.cancel()
-          reconnectJob = serviceScope.launch { reconnectAfterLinkUp() }
+          if (intent.action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+            linkUp = false
+            reconnectJob = null
+          } else {
+            linkUp = true
+            reconnectJob = serviceScope.launch { reconnectWithBackoff() }
+          }
         }
       }
 
@@ -133,7 +156,10 @@ class TapActionService : Service() {
                 ContextCompat.registerReceiver(
                     this,
                     aclReceiver,
-                    IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED),
+                    IntentFilter().apply {
+                      addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                      addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                    },
                     ContextCompat.RECEIVER_NOT_EXPORTED,
                 )
               }
@@ -142,10 +168,17 @@ class TapActionService : Service() {
       collectJob = serviceScope.launch {
         repository.tapEvents.collect { gesture ->
           DebugLog.d(TAG) { "gesture received: $gesture" }
-          onGesture(gesture)
+          // One bad gesture must not end the collector, or every later gesture is lost.
+          guarded("gesture $gesture") { onGesture(gesture) }
         }
       }
       syncJob = serviceScope.launch {
+        launch { linkUp = repository.isLinkUp() }
+        launch {
+          repository.sessionLost.collect {
+            guarded("reopen after a lost channel") { reopenAfterLoss() }
+          }
+        }
         launch { syncQuietly() } // opens the connection if none is open yet
         launch {
           // distinctUntilChanged: rebuild only when the shown text would change.
@@ -158,7 +191,7 @@ class TapActionService : Service() {
         launch {
           repository.connectionState
               .filter { it == ConnectionState.Connected }
-              .collect { showConnectAlert() }
+              .collect { guarded("connect alert") { showConnectAlert() } }
         }
         launch {
           repository.battery
@@ -189,29 +222,57 @@ class TapActionService : Service() {
     super.onDestroy()
   }
 
+  /** Runs [block]; logs its failure and swallows it, but never a cancellation. */
+  private suspend fun guarded(what: String, block: suspend () -> Unit) {
+    try {
+      block()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.e(TAG, "$what failed", e)
+    }
+  }
+
   private suspend fun syncQuietly() {
-    runCatching {
-          // The reply arrives asynchronously; the aloneSide collector resyncs if it changes.
-          repository.refreshBatteryStatus()
-          syncEarbudPresets(repository, store, force = false)
-        }
-        .onFailure { Log.w(TAG, "failed to sync earbud touch presets", it) }
+    try {
+      // The reply arrives asynchronously; the aloneSide collector resyncs if it changes.
+      repository.refreshBatteryStatus()
+      syncEarbudPresets(repository, store, force = false)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "failed to sync earbud touch presets", e)
+    }
   }
 
   private fun onGesture(gesture: TapGesture) {
     val profile = store.activeProfile(gesture.side, repository.battery.value.aloneSide())
-    val action =
-        when (val configured = store.actionFor(gesture, profile)) {
-          // An uncustomized side still runs its preset on the earbuds, which already reacted.
-          TapAction.Default ->
-              if (!store.isSideCustomized(gesture.side, profile)) return
-              else
-                  nativeReaction(store.basePreset(gesture.side, profile), gesture).emulation
-                      ?: return
-          else -> configured
-        }
-    DebugLog.d(TAG) { "gesture $gesture ($profile) -> action $action" }
-    perform(action)
+    val configured = store.actionFor(gesture, profile)
+    val decision =
+        decideGesture(
+            gesture = gesture,
+            configured = configured,
+            base = store.basePreset(gesture.side, profile),
+            customised = store.isSideCustomized(gesture.side, profile),
+            touch = repository.touch.value,
+        )
+    when (decision) {
+      is GestureDecision.EarbudsReacted ->
+          if (configured == TapAction.Default) {
+            DebugLog.d(TAG) { "gesture $gesture: left to the earbuds (${decision.how})" }
+          } else {
+            // The hand-over did not apply: the earbuds still run their own function for it.
+            Log.w(
+                TAG,
+                "gesture $gesture: the earbuds reacted (${decision.how}); not doing $configured",
+            )
+          }
+      GestureDecision.Ignore -> DebugLog.d(TAG) { "gesture $gesture ($profile): nothing to do" }
+      is GestureDecision.Perform -> {
+        DebugLog.d(TAG) { "gesture $gesture ($profile) -> action ${decision.action}" }
+        perform(decision.action)
+      }
+    }
   }
 
   private fun perform(action: TapAction) {
@@ -245,35 +306,61 @@ class TapActionService : Service() {
   }
 
   private fun sendMediaKey(code: Int) {
-    val audioManager = getSystemService(AudioManager::class.java)
-    audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-    audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    try {
+      val audioManager = getSystemService(AudioManager::class.java)
+      audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+      audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    } catch (e: RuntimeException) {
+      Log.w(TAG, "could not send media key $code", e)
+    }
   }
 
   private fun adjustVolume(direction: Int) {
-    getSystemService(AudioManager::class.java)
-        .adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+    try {
+      getSystemService(AudioManager::class.java)
+          .adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+    } catch (e: RuntimeException) {
+      // For example a SecurityException while Do Not Disturb forbids the change.
+      Log.w(TAG, "could not change the volume", e)
+    }
   }
 
   private fun startActivitySafely(intent: Intent) {
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     try {
       startActivity(intent)
-    } catch (e: ActivityNotFoundException) {
-      Log.w(TAG, "no activity for $intent", e)
+    } catch (e: RuntimeException) {
+      // ActivityNotFoundException, or a SecurityException or a background start the system denies.
+      Log.w(TAG, "could not start $intent", e)
     }
   }
 
-  private suspend fun reconnectAfterLinkUp() {
+  /**
+   * An open control channel ended with an error. If the earbuds' link is still up, tries to reopen
+   * it with a bounded backoff; a link that is down is handled by the next ACL link-up instead. A
+   * reconnect already under way keeps its place in the backoff.
+   */
+  private suspend fun reopenAfterLoss() {
+    if (!linkUp && repository.isLinkUp()) linkUp = true
+    if (!linkUp || reconnectJob?.isActive == true) return
+    reconnectJob = serviceScope.launch { reconnectWithBackoff() }
+  }
+
+  /** Tries [RECONNECT_DELAYS_MS] in turn, and stops at the first success or the last delay. */
+  private suspend fun reconnectWithBackoff() {
     for (wait in RECONNECT_DELAYS_MS) {
       delay(wait)
       if (repository.connectionState.value == ConnectionState.Connected) return
-      runCatching { repository.connect() }
-          .onSuccess {
-            return
-          }
-          .onFailure { DebugLog.d(TAG) { "reconnect after link up failed: $it" } }
+      try {
+        repository.connect()
+        return
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        DebugLog.d(TAG) { "reconnect failed: $e" }
+      }
     }
+    Log.w(TAG, "gave up reconnecting; waiting for the next link-up")
   }
 
   /**

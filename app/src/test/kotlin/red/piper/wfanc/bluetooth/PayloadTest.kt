@@ -9,10 +9,18 @@ class PayloadTest {
   private fun parse(vararg bytes: Int): Payload? =
       parsePayload(MessageType.COMMAND1, ByteArray(bytes.size) { bytes[it].toByte() })
 
+  private fun parse2(vararg bytes: Int): Payload? =
+      parsePayload(MessageType.COMMAND2, ByteArray(bytes.size) { bytes[it].toByte() })
+
+  /** Hex like `"f1 03 02"` to bytes, for captures copied from the earbuds. */
+  private fun hex(text: String): IntArray = text.trim().split(' ').map { it.toInt(16) }.toIntArray()
+
   @Test
-  fun `ignores anything that is not a COMMAND1 frame`() {
-    assertNull(parsePayload(MessageType.COMMAND2, byteArrayOf(0x1)))
+  fun `parses only COMMAND1 and COMMAND2 frames`() {
     assertNull(parsePayload(MessageType.ACK, byteArrayOf(0x1)))
+    assertNull(parsePayload(MessageType.COMMON, byteArrayOf(0x1)))
+    assertNull(parsePayload(MessageType.LARGE_COMMAND1, byteArrayOf(0x1)))
+    assertNull(parse2(0x1)) // table 2 has no init reply
   }
 
   @Test
@@ -21,8 +29,27 @@ class PayloadTest {
   }
 
   @Test
-  fun `parses the init reply marker`() {
-    assertEquals(Payload.InitReply, parsePayload(MessageType.COMMAND1, byteArrayOf(0x1)))
+  fun `parses the init replies a real WF-1000XM6 and WF-1000XM5 sent`() {
+    assertEquals(
+        Payload.InitReply(protocolVersion = 0x03003033, table1 = true, table2 = true),
+        parse(*hex("01 00 03 00 30 33 00 00")),
+    )
+    assertEquals(
+        Payload.InitReply(protocolVersion = 0x03003018, table1 = true, table2 = true),
+        parse(*hex("01 00 03 00 30 18 00 00")),
+    )
+    // The table flags are EnableDisable, so 1 means "not supported".
+    assertEquals(
+        Payload.InitReply(protocolVersion = 0x03003033, table1 = true, table2 = false),
+        parse(*hex("01 00 03 00 30 33 00 01")),
+    )
+  }
+
+  @Test
+  fun `rejects an init reply of the wrong size or with a foreign marker`() {
+    assertNull(parse(0x01))
+    assertNull(parse(*hex("01 00 03 00 30 33 00")))
+    assertNull(parse(*hex("01 01 03 00 30 33 00 00")))
   }
 
   @Test
@@ -215,18 +242,221 @@ class PayloadTest {
   }
 
   @Test
-  fun `parses the combined left right assignable-presets record`() {
+  fun `parses the wear records of the telemetry log as WearEvent`() {
+    fun record(name: String) =
+        parsePayload(
+            MessageType.COMMAND1,
+            byteArrayOf(0xc9.toByte(), 0x01, name.length.toByte()) +
+                name.toByteArray(Charsets.US_ASCII) +
+                byteArrayOf(0, 0),
+        )
+
+    assertEquals(Payload.WearEvent(EarbudSide.LEFT, worn = false), record("lUnitRemove"))
+    assertEquals(Payload.WearEvent(EarbudSide.RIGHT, worn = true), record("rUnitWear"))
+    // libmdr matches the bare names, which carry no side.
+    assertEquals(Payload.WearEvent(null, worn = true), record("unitWear"))
+    assertEquals(Payload.WearEvent(null, worn = false), record("unitRemove"))
+  }
+
+  @Test
+  fun `parses the combined left right assignable-presets record, reply and notify`() {
     val status =
         parsePayload(MessageType.COMMAND1, byteArrayOf(0xf7.toByte(), 0x03, 0x02, 0x35, 0x20))
             as Payload.AssignablePresetsStatus
     assertEquals(AssignablePreset.AMBIENT_SOUND_CONTROL_QUICK_ACCESS, status.left)
     assertEquals(AssignablePreset.PLAYBACK_CONTROL, status.right)
+    assertEquals(false, status.notify)
+
+    val notify = parse(0xf9, 0x03, 0x02, 0x20, 0x72) as Payload.AssignablePresetsStatus
+    assertEquals(AssignablePreset.PLAYBACK_CONTROL, notify.left)
+    assertEquals(AssignablePreset.CUSTOM2, notify.right)
+    assertEquals(true, notify.notify)
+  }
+
+  @Test
+  fun `parses the voice assistant setting, reply and notify`() {
+    assertEquals(
+        Payload.VoiceAssistantStatus(VoiceAssistant.VOICE_RECOGNITION, notify = false),
+        parse(0xf7, 0x04, 0x30),
+    )
+    val off = parse(0xf9, 0x04, 0xff) as Payload.VoiceAssistantStatus
+    assertTrue(off.value.isOff)
+    assertTrue(off.notify)
+  }
+
+  @Test
+  fun `parses the touch capability a WF-1000XM6 reports`() {
+    // Built from the decoded XM6 reply: left key 0 default 35 with presets 35, 20, 71, ff; right
+    // key 1 default 20 with presets 35, 20, 72, ff. Layout: libmdr
+    // AssignableSettingsPresetCapability.
+    val capability =
+        (parse(*Xm6Touch.capabilityBytes()) as Payload.TouchCapabilityStatus).capability
+
+    assertEquals(2, capability.keys.size)
+    val left = capability.forSide(EarbudSide.LEFT)!!
+    assertEquals(TouchKeyType.TOUCH_SENSOR, left.type)
+    assertEquals(AssignablePreset.AMBIENT_SOUND_CONTROL_QUICK_ACCESS, left.defaultPreset)
+    assertEquals(
+        listOf(
+            AssignablePreset.AMBIENT_SOUND_CONTROL_QUICK_ACCESS,
+            AssignablePreset.PLAYBACK_CONTROL,
+            AssignablePreset.CUSTOM1,
+            AssignablePreset.NO_FUNCTION,
+        ),
+        left.presets.map { it.preset },
+    )
+    val custom1 = left.preset(AssignablePreset.CUSTOM1)!!
+    assertEquals(
+        listOf(
+            TouchAction.SINGLE_TAP,
+            TouchAction.DOUBLE_TAP,
+            TouchAction.TRIPLE_TAP,
+            TouchAction.LONG_PRESS_DURING_ACTIVATE,
+        ),
+        custom1.customisableActions.map { it.action },
+    )
+    assertEquals(
+        TouchFunction.NC_ASM,
+        custom1.customisable(TouchAction.SINGLE_TAP)!!.defaultFunction,
+    )
+    assertTrue(
+        TouchFunction.QUICK_ATTENTION in
+            custom1.customisable(TouchAction.LONG_PRESS_DURING_ACTIVATE)!!.functions
+    )
+    val right = capability.forSide(EarbudSide.RIGHT)!!
+    assertEquals(AssignablePreset.PLAYBACK_CONTROL, right.defaultPreset)
+    assertEquals(
+        listOf(
+            AssignablePreset.AMBIENT_SOUND_CONTROL_QUICK_ACCESS,
+            AssignablePreset.PLAYBACK_CONTROL,
+            AssignablePreset.CUSTOM2,
+            AssignablePreset.NO_FUNCTION,
+        ),
+        right.presets.map { it.preset },
+    )
+  }
+
+  @Test
+  fun `rejects a touch capability that ends early or has trailing bytes`() {
+    val bytes = Xm6Touch.capabilityBytes()
+    assertNull(parse(*bytes.copyOf(bytes.size - 1)))
+    assertNull(parse(*(bytes + 0x00)))
+  }
+
+  @Test
+  fun `parses the per-gesture touch settings a WF-1000XM6 reports and notifies`() {
+    val original = parse(*Xm6Touch.originalExtBytes()) as Payload.TouchExtStatus
+    assertEquals(false, original.notify)
+    assertEquals(Xm6Touch.originalExt(), original.settings)
+    assertEquals(
+        TouchFunction.QUICK_ATTENTION,
+        original.settings.function(
+            AssignablePreset.CUSTOM1,
+            TouchAction.LONG_PRESS_DURING_ACTIVATE,
+        ),
+    )
+
+    val echo =
+        parse(0xfd, *Xm6Touch.originalExtBytes().copyOfRange(1, 27)) as Payload.TouchExtStatus
+    assertEquals(true, echo.notify)
+  }
+
+  @Test
+  fun `rejects a touch settings record with a wrong count or an unknown function`() {
+    val bytes = Xm6Touch.originalExtBytes()
+    assertNull(parse(*bytes.copyOf(bytes.size - 1)))
+    assertNull(parse(0xfb, 0x03, 0x01, 0x71, 0x01, 0x00, 0x7e)) // function 0x7e does not exist
+  }
+
+  @Test
+  fun `parses the wear status of table 2 and maps each code to both sides`() {
+    assertEquals(
+        Payload.WearingStatus(WearState(left = true, right = true)),
+        parse2(0xf3, 0x00, 0x00),
+    )
+    assertEquals(
+        Payload.WearingStatus(WearState(left = false, right = true)),
+        parse2(0xf3, 0x00, 0x02),
+    )
+    assertEquals(
+        Payload.WearingStatus(WearState(left = true, right = false)),
+        parse2(0xf5, 0x00, 0x03),
+    )
+    assertEquals(
+        Payload.WearingStatus(WearState(left = false, right = false)),
+        parse2(0xf3, 0x00, 0x04),
+    )
+    assertEquals(Payload.WearingStatus(WearState.UNKNOWN), parse2(0xf3, 0x00, 0x01))
+    assertNull(parse2(0xf3, 0x00, 0x09))
+    assertNull(parse2(0xf3, 0x01, 0x00))
+    assertNull(parse2(0xf3, 0x00))
+  }
+
+  @Test
+  fun `parses the alert a WF-1000XM6 asks, with its action type`() {
+    assertEquals(
+        Payload.AlertNotified(
+            AlertMessage.DISABLE_VOICE_ASSISTANT_SENSOR,
+            AlertActionType.POSITIVE_NEGATIVE,
+        ),
+        parse(0x99, 0x00, 0x0f, 0x01),
+    )
+    assertEquals(
+        Payload.AlertNotified(0x65, AlertActionType.CONFIRMATION_ONLY),
+        parse(0x99, 0x00, 0x65, 0x00),
+    )
+    // An action type this app does not know still reaches the caller, as null.
+    assertEquals(Payload.AlertNotified(0x0f, null), parse(0x99, 0x00, 0x0f, 0x07))
+    assertNull(parse(0x99, 0x01, 0x0f, 0x01)) // not the fixed-message alert type
+    assertNull(parse(0x99, 0x00, 0x0f))
+  }
+
+  @Test
+  fun `parses the notify that the earbuds close the control channel`() {
+    assertEquals(Payload.ControlChannelClosing, parse(0x49, 0x0f))
+  }
+
+  @Test
+  fun `parses the notify that asks for another control transport`() {
+    val address = "AA:BB:CC:DD:EE:FF".toByteArray(Charsets.US_ASCII).map { it.toInt() }
+    assertEquals(
+        Payload.ControlTransportSwitch(ControlTransport.BLE_GATT, "AA:BB:CC:DD:EE:FF"),
+        parse(0x49, 0x0e, 0x01, *address.toIntArray()),
+    )
+    // Without the address bytes the request still names the transport.
+    assertEquals(
+        Payload.ControlTransportSwitch(ControlTransport.SPP, null),
+        parse(0x49, 0x0e, 0x00),
+    )
+    assertNull(parse(0x49, 0x0e, 0x07)) // unknown transport
+    assertNull(parse(0x49, 0x05))
+  }
+
+  @Test
+  fun `parses the noise control availability notify without treating it as a mode`() {
+    assertEquals(
+        Payload.AncAvailability(NcAsmType.DUAL_NOISE_ADAPTATION, available = false),
+        parse(0x65, 0x19, 0x01),
+    )
+    assertEquals(
+        Payload.AncAvailability(NcAsmType.DUAL_NOISE_ADAPTATION, available = true),
+        parse(0x65, 0x19, 0x00),
+    )
+    assertNull(parse(0x65, 0x19))
+  }
+
+  @Test
+  fun `parses the NC ASM notify a WF-1000XM6 sent with one earbud out as Ambient Sound`() {
+    // Seen live: asked for Noise Cancelling with the left bud out, the buds switched to Ambient.
+    val status = parse(0x69, 0x19, 0x00, 0x01, 0x01, 0x00, 0x14, 0x00, 0x00) as Payload.AncStatus
+    assertEquals(AncMode.AMBIENT_SOUND, status.settings.mode)
+    assertEquals(20, status.settings.ambientLevel)
   }
 
   @Test
   fun `returns null for a preset record with an unknown param id or too few bytes`() {
     assertNull(
-        parsePayload(MessageType.COMMAND1, byteArrayOf(0xf7.toByte(), 0x04, 0x02, 0x35, 0x20))
+        parsePayload(MessageType.COMMAND1, byteArrayOf(0xf7.toByte(), 0x05, 0x02, 0x35, 0x20))
     )
     assertNull(parsePayload(MessageType.COMMAND1, byteArrayOf(0xf7.toByte(), 0x03, 0x02, 0x35)))
   }
