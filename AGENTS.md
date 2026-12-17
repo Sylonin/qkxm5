@@ -297,7 +297,7 @@ before using the other.
   Runtime/Tooling below).
 - `tools/xm5-probe/src/main.rs` — one-shot protocol-sweep + live tap-telemetry listener CLI; reach
   for this before guessing at undiscovered protocol surface (e.g. the rest of `COMMAND2`/table2).
-  Env vars (all hex): `EARBUDS_ADDR=AA:BB:...` (defaults to the XM5's address in the source),
+  Env vars (all hex): `EARBUDS_ADDR=AA:BB:...` (required),
   `GET_PARAM=[messageType:]paramId[,...]` (messageType defaults to `0xc`, e.g.
   `GET_PARAM=0e:05,03`), `SET_PRESET=paramId:byte,byte,...` (e.g. `SET_PRESET=03:02,20,35`),
   `SEND=[messageType:]payload[,...]` for raw payloads (e.g. `SEND=0600,6619,f003`). It enables tap
