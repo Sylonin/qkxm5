@@ -1,0 +1,311 @@
+:PROPERTIES:
+:ID:       b1b99a20-15f3-4546-832f-f3e2943879e4
+:END:
+#+title: WF-1000XM6: play/pause cancels itself out with one bud in use
+
+* Report
+With the WF-1000XM6 and this app installed, play/pause sometimes cancels itself out after one bud goes back into the case.
+- A tap on the remaining bud plays, then pauses about 1 s later.
+- If media was already playing, a tap pauses for a moment and playback resumes.
+- It has not happened with the WF-1000XM5. It cannot be triggered on demand.
+
+The two symptoms are mirror images: an explicit action followed by its opposite. That is what one bud action (AVRCP PLAY or PAUSE) followed by one app-sent toggle (=KEYCODE_MEDIA_PLAY_PAUSE=) would produce. It is also what a wear-sensor flicker would produce. The capture below separates the two.
+
+* Observed on a Linux PC, 2026-12-16
+One docking test on the XM6 (firmware 2.0.5) with =xmctl monitor= holding the channel, the phone app not connected and media playing on the PC. Both buds worn, then the left bud docked with the lid open, the right bud tapped three times, then the left bud worn again. Each tap toggled playback once.
+- A docked XM6 bud reports 0%, as the XM5 does: =25 09 00 00 5d 00 64 64= (left 0, not charging; right 93%). The notify arrived about 4 s after =lUnitRemove=. So =aloneSide()= sees the docked side on the XM6 too, and hypothesis 4 is less likely for a plain dock.
+- Taking a bud out of the ear logs =lUnitRemove= at once, followed by an NC/ASM notify =69 19 00 01 01 01 14 00 00=. Its Auto Ambient Sound byte is 0 although the setting is on; the reason is unknown.
+- The presets stayed =f7 03 02 ff 20= (left =NO_FUNCTION=, right 0x20) before docking, while docked and after. The buds did not reset them on docking. Nothing wrote them during the test, so this says nothing about whether a write made while one bud is docked is applied.
+- Each tap on the right bud (preset 0x20) produced an =opPause= or =opPlay= record about 150 ms before its =keyRTap= record, and a =a5 01 00 0X 00= notify (02 after a pause, 01 after a play) just before both. The bud acts on the tap itself; with an app action on the same gesture, that is the first half of the double toggle.
+- The XM6 ignores NC/ASM writes while no earbud is worn: it acknowledges them, may notify the new value, and a read right after shows the old one. Preset writes made at the moment a bud docks could be dropped the same way. Step 6 below (read the presets back after docking) tests that.
+
+* Result of the phone capture, 2026-12-16
+Capture: =/tmp/solo-quirk-20261216-173740/= (Android 17 phone, qkxm5 1.3, XM6 firmware 2.0.5, AntennaPod). Both symptoms reproduced on every tap with the left bud docked. With custom tap actions off, taps behaved normally (MARK 8 and 9).
+
+*Verdict: hypothesis 1a, confirmed.* The XM6 refuses any preset pair without Playback Control (=20=) on at least one side, and keeps its current presets. It does so because such a pair turns off the voice assistant, which needs a confirmation that qkxm5 never gives (see "Why the XM6 refuses" below). In the dock trials the left side kept its normal preset, Ambient Sound Control (=35=), so the app's write of =35 ff= was refused. The remaining bud kept acting on the tap itself, and the app sent its own play/pause on top. Docking plays no part; see "Preset rule on the XM6" below.
+
+- The right side's ALONE profile maps =RIGHT_TAP= to =PlayPause=, so =effectivePreset= wants =NO_FUNCTION= on the right while the left is docked, and the sync sends =f8 03= with =35 ff=.
+- Each time the left bud's level drops to 0% (17:38:37, 17:40:24, 17:40:33, 17:40:46, 17:41:54), the sync's read =f7 03 02 35 20= is followed 23 to 72 ms later by the notify =f9 03 02 35 20=. Each time the left bud comes back, when the target equals the live presets and nothing is written, no notify follows. The notify is the buds' answer to the write, and it carries the unchanged presets.
+- The read-back 35 s after a dock (17:41:21, step 6) still shows =R=PLAYBACK_CONTROL(20)=.
+- The app never notices: =setAssignablePresets= sets its cache to the written values (=EarbudsRepository.kt:224-229=), the =f9 03= notify is ignored, and =onGesture= (=TapActionService.kt:201-215=) acts on the configured profile, not on the preset the bud runs.
+
+The two symptoms, from the bud's AVRCP key (=dumpsys bluetooth_manager=), the gesture log, the app log and the player events (=dumpsys audio=):
+
+| Time         | Play then pause                         | Time         | Pause then resume                        |
+|--------------+-----------------------------------------+--------------+------------------------------------------|
+| 17:39:01.584 | bud sends AVRCP PLAY                    | 17:41:41.700 | bud sends AVRCP PAUSE                    |
+| 17:39:01.602 | =opPlay=                                | 17:41:41.722 | player paused                            |
+| 17:39:01.705 | player started                          | 17:41:41.782 | =opPause=                                |
+| 17:39:01.775 | app: =RIGHT_TAP (ALONE) -> PlayPause=   | 17:41:41.907 | app: =RIGHT_TAP (ALONE) -> PlayPause=    |
+| 17:39:02.092 | player paused                           | 17:41:42.285 | player started again                     |
+
+Why it looked intermittent: the app only switches to the ALONE profile when the docked bud reports 0%. The left bud had to be seated firmly before it did (MARK 6), and until then it reported its real level, the NORMAL profile stayed active, and taps behaved normally. The XM5 has no such rule, so it never showed the problem.
+
+The right bud never registered as docked. From 17:38 to 17:48 its level stayed at 79% (=4f=) in every battery frame, and the notify =15 01 <left> <right>= only ever changed its left byte (=00= when the left was docked, =01= when it was out; this reading of the frame is inferred from the timing). After both buds went into the case at 17:48, the right bud still logged =rUnitWear= and =rUnitRemove= and kept playing from inside the case. Its charging contacts are probably not touching the case pins.
+
+* Preset rule on the XM6, tested from a Linux PC on 2026-12-16
+Firmware 2.0.5, qkxm5 force-stopped, writes with =tools/xm5-probe= (=SET_PRESET=03:02,L,R=, then =GET_PARAM=03=, and a second read 2 s later). Starting presets =20 35=.
+
+| Written (L R) | Read back | Result                                 |
+|---------------+-----------+----------------------------------------|
+| =35 ff=       | unchanged | refused                                |
+| =ff 35=       | unchanged | refused                                |
+| =ff ff=       | unchanged | refused                                |
+| =10 ff=       | unchanged | refused                                |
+| =ff 10=       | unchanged | refused                                |
+| =35 10=       | unchanged | refused                                |
+| =10 35=       | unchanged | refused                                |
+| =35 35=       | unchanged | refused                                |
+| =ff 20=       | =ff 20=   | applied                                |
+| =20 ff=       | =20 ff=   | applied                                |
+| =35 20=       | =35 20=   | applied                                |
+| =20 20=       | =20 20=   | applied                                |
+| =20 35=       | =20 35=   | applied                                |
+| =10 20=       | =ff 20=   | applied, Volume Control stored as =ff= |
+| =20 10=       | =20 ff=   | applied, Volume Control stored as =ff= |
+
+- The buds accept a pair only when at least one side is Playback Control (=20=). Every pair with a =20= was applied, and every pair without one was refused.
+- A refused write is acknowledged, followed by =f9 03= with the current presets, and changes nothing. An applied write is followed by =f9 04 30=, then =f9 03= with the new presets. In the dock test and in the phone log, =f5 05 02= came next.
+- Docking does not matter. With the left bud docked (battery =00=) and the right worn, =20 ff= was applied. Taps on the right then logged only =keyRTap=, =keyRDoubleTap= and =keyRTripleTap=, with no =op*= record. So =ff= silences the side on the XM6.
+- The presets were restored to =20 35= afterwards.
+- 18:11:37 in the phone log (before this test): presets went from =ff 20= to =35 20= with =f9 04 30=, so the app wrote =35 20= there, for a reason not visible in the log.
+
+*Same test on the WF-1000XM5* (both buds worn, qkxm5 force-stopped, starting presets =ff 20=): every pair in the table was applied and read back the same 1.5 s later, including =35 ff=, =ff 35=, =ff ff= and =35 35=. Volume Control (=10=) is stored as =ff= on the XM5 too. The XM5 answers an applied write with =f9 03= only, without =f9 04 30=. Its presets were restored to =ff 20=. The XM5 has no Playback Control rule, which is why the double toggle never happened on it.
+
+Consequence for qkxm5: without the alert channel, a side can only be set to =NO_FUNCTION= on the XM6 while the other side runs Playback Control. The next section shows two ways around this. In every case, the app has to read the =f9 03= answer, or read the presets back, to learn whether a write took.
+
+* Why the XM6 refuses, tested from a Linux PC on 2026-12-16
+Found by decompiling Sound Connect 13.4.0 (=com.sony.songpal.mdr=) and testing on the XM6 (firmware 2.0.5, qkxm5 force-stopped). Raw output: =/tmp/sc-re/probe-*.log=.
+
+*The buds ask before they turn off the voice assistant.* The voice assistant (press and hold) belongs to the Playback Control preset. A pair without =20= removes it, and the buds ask the app to confirm. Sound Connect enables these questions with =94 00 00= (alert channel on, fixed messages) and answers them with =98=. qkxm5 never sends =94 00 00=, so the buds cannot ask, and they keep the old presets.
+
+| Sent                                           | Buds answered                                             |
+|------------------------------------------------+-----------------------------------------------------------|
+| =94 00 00=, =f8 03 02 35 ff=                   | =99 00 0f 01=: "voice assistant will be turned off", yes or no |
+| =94 00 00=, =f8 03 02 71 ff= or =71 72=        | the same question                                         |
+| =94 00 00=, =f8 03 02 35 ff=, =98 00 0f 01=    | =f9 04 ff= (voice assistant off), =f9 03 02 35 ff=: applied |
+| =f8 04 30=                                     | =f9 04 30=: voice assistant back on                       |
+
+- Alert =0x0f= is =CAUTION_FOR_DISABLE_VOICE_ASSISTANT_ASSIGNABLE_SENSOR=. Its last byte =01= means the buds expect a yes (=98 00 0f 01=) or no (=98 00 0f 00=) answer.
+- The =f9 04 30= after each applied write in the earlier test is the buds announcing the voice assistant setting; =f9 04 ff= means it is off.
+- The voice assistant does not come back when =20= returns. It came back only after =f8 04 30=.
+
+*The XM6 lists what each side accepts.* The capability read =f0 03= answers =f1 03=. Decoded with libmdr's layout:
+
+| Side  | Default                      | Presets offered                                  |
+|-------+------------------------------+--------------------------------------------------|
+| Left  | Ambient Sound Control (=35=) | =35=, =20=, Custom 1 (=71=), Not Assigned (=ff=) |
+| Right | Playback Control (=20=)      | =35=, =20=, Custom 2 (=72=), Not Assigned (=ff=) |
+
+- Volume Control (=10=) is not offered on the XM6, which is why the buds store it as =ff=.
+- Custom 1 and Custom 2 let each gesture be set on its own: single, double and triple tap, and press and hold. Each can be noise control, play/pause, next, previous, volume up, volume down or nothing (=00=); press and hold can also be Quick Attention. The defaults are noise control, volume up, volume down and Quick Attention.
+- The per-gesture settings are read with =fa 03= and written with =fc 03=; the buds answer with =fd 03=. Tested: =fc 03= with Custom 2 single tap set to nothing, then =f8 03 02 20 72=, was applied and read back. The buds also sent alert =99 00 66 00= (repeat tap for volume turned off), which needs no answer.
+- Everything was restored to =20 35=, the original Custom 1 and 2 settings and voice assistant =30=, and read back.
+
+*Other settings the XM6 has.* The three General Setting slots are side tone (=d1=, on), multipoint (=d2=, on) and "Use Noise Canceling when only one earbud is worn" (=d4=, off). There is no switch for the touch sensors.
+
+What this means for qkxm5:
+
+1. Send =94 00 00= after connecting, and answer alert =0x0f= with yes when the profile needs a side without Playback Control. The buds then apply pairs such as =35 ff=, and the voice assistant stays off until the app sends =f8 04 30=. qkxm5 must turn it back on itself when it restores the presets.
+2. Or use Custom 1 or Custom 2 to silence only the gestures the profile takes over, and keep Playback Control on the other side, so no question comes up. For the ALONE profile with the left bud docked, that is =20 72= with the right single tap set to nothing.
+3. In both cases, treat the =f9 03= notify as the live presets.
+
+* Fix, tested on the phone on 2026-12-16
+qkxm5 no longer silences a whole XM6 side. A side with customised gestures runs its Custom preset (Custom 1 left, Custom 2 right). Only the customised gestures get "no function"; the others keep their native function. When the buds ask whether to turn off the voice assistant (alert =0x0f=), the app saves the current value and answers yes, but only for its own preset write. It writes the value back once a side runs Playback Control again. A gesture the buds already handled is left to them, so the app never sends a second play/pause.
+
+Test with the right bud in its case. The left alone profile is Playback, with Hold set to "Switch noise cancelling/ambient".
+- The left side ran =71= with the Custom 1 functions tap =20=, double =21=, triple =22= and hold =00=.
+- Each tap paused or resumed once. The app logged "left to the earbuds" for every tap and for the double tap.
+- Hold switched noise control, and the buds applied Noise Canceling with one bud worn.
+- When the right bud came back, the app restored the presets =20 35= and the Custom 1 entry =02 01 23 02 24 22 10=. It also restored the voice assistant =30=.
+
+Of the items under "Things in qkxm5 that look wrong", the optimistic preset cache and the ignored =f9 03= notify are fixed. The =AGENTS.md= line references and the =Payload.TapEvent= name are fixed too. =parseTapTelemetry= still stops at an empty string at offset 2.
+
+* Hypotheses, ranked
+This ranking comes from reading the code and the Android sources. None of it is confirmed on an XM6. Every hypothesis names the observation that confirms or refutes it. The step numbers refer to the checklist further down.
+
+** 1. The bud still acts on the tap while the app also emulates it
+The app can act twice by design. =TapActionService.onGesture= (=app/src/main/kotlin/red/piper/wfanc/tapaction/TapActionService.kt:201-215=) never checks what the bud runs.
+- It acts when the active profile customises the gesture, or when the side is customised and the gesture is "Earbud default" (=:205-210=, =TapActionStore.kt:121-123=).
+- Its only play/pause is =KEYCODE_MEDIA_PLAY_PAUSE= (=:221=, =sendMediaKey= =:247-251=). That is a toggle.
+- This is only correct while the bud runs =NO_FUNCTION= (0xff) on that side. If it runs its own PLAYBACK_CONTROL (0x20) instead, the bud sends an explicit PLAY or PAUSE and the app then toggles it back.
+
+Four ways the bud can still be running its own preset:
+- *1a. The XM6 accepts the write but does not apply it.* It may drop it while a bud is docked, apply it to the other side, or reset it when a bud docks or the roles swap. =EarbudsRepository.setAssignablePresets= (=bluetooth/EarbudsRepository.kt:224-229=) sets =_leftPreset= and =_rightPreset= right after the ack, with no read-back, so the app believes the write worked. The xmctl README says the buds can accept a write and not apply it. AGENTS.md confirms =NO_FUNCTION= on the XM5 only and lists the XM6 preset bytes as "not yet confirmed". The solo plan (=.omp/plans/SOLO_EARBUD_ACTIONS_PLAN.md=, "Assumptions & contingencies") says to keep the feature if the buds ignore the write while one bud is out. On the XM6 that case is exactly this symptom.
+- *1b. The window before the resync finishes.* =onGesture= reads =aloneSide()= at gesture time (=:202=). The bud only gets the new preset after the resync: two battery requests, one =f6 03= read, one =f8 03= write, each waiting for an ack (=:192-199=, =tapaction/EarbudPresetSync.kt:12-34=, =bluetooth/EarbudsConnection.kt:51-61=). A tap inside that window is native plus emulated.
+- *1c. A failed sync is never retried.* =syncQuietly= logs a warning and gives up (=:192-199=). Causes: connect backoff of 15 s (=EarbudsRepository.kt:261-266=), an ack timeout of 5 s that also closes the socket (=EarbudsConnection.kt:55-60=), or the link dropping when a bud docks. The only retries are a later =Connected= transition (=:170-173=) or another =aloneSide= change (=:165-168=). Until then every tap doubles. This fits "sometimes".
+- *1d. Two syncs run at once and the older target lands last.* The first sync (=:149=), the =aloneSide= collector (=:165-168=), the =Connected= collector (=:170-173=) and the Tap actions screen all call the sync. =EarbudPresetSync.kt:9-10= says concurrent calls are harmless. Each call computes its target after its own read and writes after waiting for the send lock, so an older target can be written last. [INFERENCE]
+
+- Explains the ~1 s gap: partly. The bud acts when it decides the tap (after its multi-tap window). The app acts when the =key*= record arrives over RFCOMM. The lag between the two paths is not measured. The capture timestamps measure it.
+- Explains "sometimes": 1b, 1c and 1d depend on timing and link state. 1a depends on which bud docks.
+- Confirm: for the failing tap the summary shows =APP-ACT ... PlayPause= and a bud action for the same tap (=AVRCP-KEY= PLAY or PAUSE, =MCP=, or =TELEM-OP opPlay/opPause=). The last =PRESET-READ= before the tap shows the remaining side is not =NO_FUNCTION(ff)=, or an =APP-WARN failed to sync= follows the dock.
+- Refute: the symptom stays with custom actions off (step 8). Or the failing tap has no =APP-ACT= line.
+
+** 2. Wear detection pauses or resumes around the tap
+The XM6 firmware 2.0.5 advertises the wear-pause function (0xF1 in its table 1 support list), and a read of record 0x01 (=PLAYBACK_CONTROL_BY_WEARING=) returned =00=. That is ENABLE in libmdr's enum; xmbuds records the byte and does not interpret it (xmbuds =knowledge/xm6-mdr-reads.md= and =xm6-mdr-reads.log=). The buds log wear changes as =unitWear= and =unitRemove= records on the same =0xc9= channel (libmdr =HeadphonesV2T1.cpp:1212-1218=; AGENTS.md calls them =rUnitWear= and =rUnitRemove=). The app drops them without a trace: only =key*= names become gestures (=Payload.kt:149-160=). With Debug logging on they appear only as raw hex.
+
+A tap presses the bud in the ear. That can make the sensor report "removed" and then "worn" again. With two buds in, one flicker does not pause, because the other bud is still worn. With one bud left, a single flicker means no bud is worn, so playback pauses, and it resumes on the next "worn". [INFERENCE: Sony's exact rule is not documented.] That gives both symptoms and the 1 s debounce, and it explains why it appears only after going to one bud.
+- Explains the ~1 s gap: yes, as a sensor debounce. Explains "sometimes": yes, it depends on how the bud sits. Survives force-stopping the app: yes.
+- Confirm: =TELEM-WEAR= (=unitRemove= then =unitWear=) within about 2 s before the unwanted pause or resume, with no =APP-ACT= line. The symptom goes away with "Pause when removed" off in Sound Connect (step 12).
+- Refute: no =TELEM-WEAR= records around the failure.
+
+** 3. The phone's Bluetooth stack gets two sources or changes the audio route
+This does not involve the app. It survives force-stopping it.
+- *3a. Two sources for one tap.* A classic AVRCP key goes to =AvrcpTargetService.sendMediaKeyEvent= and then =AudioManager.dispatchMediaKeyEvent= (AOSP android16-release =AvrcpTargetService.java:511-541=, tag =AvrcpTargetService=). An LE Audio Media Control request goes to =MediaControlProfile.onMediaControlRequest= (=MediaControlProfile.java:404-440=) and calls =playCurrent()= or =pauseCurrent()= directly. =MediaPlayerList.sendMediaKeyEvent= says it is used only by MCP. The XM6 advertises =CONNECTION_MODE_CLASSIC_AUDIO_LE_AUDIO= (0xE7) and =TWS_SUPPORTS_A2DP_LEA_UNI_LEA_BROAD_WITH_CTKD= (0x40), and its owner switched it to LE Audio from a phone while xmbuds was being tested (xmbuds =knowledge/xm6-mdr-reads.md=). Which transport this phone uses for the key is not known. If a bud sends both for one tap, the player sees two commands.
+- *3b. An MCP PLAY changes the active audio device.* =MediaControlGattService.handleMediaControlPointRequest= (=MediaControlGattService.java:1292-1360=) removes the active A2DP device and sets the LE Audio device active on every PLAY. A route change can pause the player.
+- *3c. The native AVRCP layer.* For PLAY (0x44) from a device that is not the active one, =system/profile/avrcp/device.cc= sets it active and skips the key if music is already playing (tag =avrcp=, log line "Setting ... to be the active device" or "Skipping sendKeyEvent since music is already playing").
+- *3d. Becoming noisy.* A2DP and LE Audio headsets are in =BECOMING_NOISY_INTENT_DEVICES_SET= (=AudioDeviceInventory.java=). Removing the device sends =ACTION_AUDIO_BECOMING_NOISY= and many players pause. =AudioService.BECOMING_NOISY_DELAY_MS= is 1000. That delays removing the device, not the pause, so do not read it as the 1 s gap without evidence.
+- *3e. A stale play state on the bud.* The bud decides PLAY or PAUSE from its own view of the playback state. After a dock or role swap that view may lag. [INFERENCE]
+- Explains the ~1 s gap: maybe, through the route change. Explains "sometimes": yes.
+- Confirm: no =APP-ACT=. Two bud-sourced commands (=AVRCP-KEY= plus =MCP=, or PLAY then PAUSE), or one command followed by =NOISY=, =ROUTE= or =A2DP-STREAM ... stopped playing=.
+- Refute: exactly one bud-sourced command per tap and no route or noisy lines.
+
+** 4. The XM6 reports a docked bud differently, so the profile flaps
+=aloneSide()= (=EarbudsRepository.kt:78-84=) needs one level above 0 and the other exactly 0. It reads bytes 2 and 4 of the =0x23= and =0x25= battery record and ignores the charging bytes 3 and 5 (=Payload.kt:75-85=). "A docked bud reports 0%" was confirmed only on the XM5 (AGENTS.md, "Used-alone profile"). The xmbuds notes show the XM6 advertises function 0x29 (battery with thresholds) and not 0x21, and its =22 09= reply is =55 00 54 00 64 64=: left level and charging flag, right level and charging flag, then two thresholds (xmbuds =knowledge/xm6-mdr-reads.md=, and the =decodes_batteries= test in xmctl's =crates/proto/src/message.rs=). A docking test on the PC showed a docked XM6 bud at 0% (see "Observed on a Linux PC"), so this hypothesis only holds if the reading flaps around the moment of docking.
+- If a docked XM6 bud reports its real level with charging set, =aloneSide()= stays null and the ALONE profile never applies.
+- If it reports 0% with the lid closed and a real level with the lid open, =aloneSide()= flips, and every flip starts a sync (=:165-168=). Each sync is a new chance for 1b to 1d.
+- Explains the ~1 s gap: no. Explains "sometimes": yes.
+- Confirm: =BATT-RAW= lines for a docked bud show a non-zero level with =chg=1=, or the 0% line appears late or alternates.
+- Refute: =BATT-RAW= shows the docked side at 0% within a few seconds on every trial, with no flapping.
+
+** 5. The XM6 sends a gesture record twice
+=tapEvents= has no de-duplication (=EarbudsRepository.kt:113-115,362=), and the service performs every event (=TapActionService.kt:142-147=). One =key*= record per tap gives one toggle. Two give two, which cancel. =op*= records cannot make the app act: =parseTapTelemetry= returns null for any name that is not a gesture (=Payload.kt:155-157=). So "key* plus op*" is evidence that the bud acted (hypothesis 1), not a cause by itself.
+- Confirm: two =GESTURE= lines (or two =TELEM-KEY= lines) for one physical tap.
+- Refute: one line per tap.
+
+** 6. The XM6 keeps its presets in record 0x0E
+libmdr picks =ASSIGNABLE_SETTINGS_WITH_LIMITATION= (0x0E) over 0x03 whenever the support list has function 0xFE (=DetailsV2.hpp:474-477=, write path =HeadphonesV2.cpp:836-855=). The app only reads and writes record 0x03 (=Payload.kt:162-168=) and =xm6-checklist.org= checks for 0xF3, not 0xFE. The recorded XM6 firmware 2.0.5 support list has 0xF3 and no 0xFE (xmbuds =knowledge/xm6-mdr-reads.log=, support functions table 1), so on that firmware the app targets the right record. A newer firmware could differ. A preset byte the app does not know also matters: =nativeReaction= knows only 0x20 and 0x35 (=tapaction/TapAction.kt:106-128=), so a native 0x21, 0x22 or 0x46 gives no emulation.
+- This would break the feature on every use, not "sometimes". It is last because the recorded list already argues against it.
+- Confirm: =SUPPORT= shows =fe=yes= (a newer firmware), or the baseline =PRESET-READ= shows a byte other than 00, 10, 20, 35 or ff.
+- Refute: =f3=yes, fe=no= and a known preset byte.
+
+* What each hypothesis explains
+| Hypothesis                  | ~1 s gap | "Sometimes"      | Needs the app | Survives app force-stop |
+|-----------------------------+----------+------------------+---------------+-------------------------|
+| 1a write not applied        | partly   | partly (which bud) | yes         | no                      |
+| 1b resync window            | partly   | yes              | yes           | no                      |
+| 1c failed sync, no retry    | partly   | yes              | yes           | no                      |
+| 1d concurrent syncs         | partly   | yes              | yes           | no                      |
+| 2 wear detection            | yes      | yes              | no            | yes                     |
+| 3 stack: two sources, route | maybe    | yes              | no            | yes                     |
+| 4 docked-bud reading        | no       | yes              | yes (feeds 1) | no                      |
+| 5 duplicate gesture record  | maybe    | maybe            | yes           | no                      |
+| 6 record 0x0E               | no       | no               | yes (feeds 1a)| no                      |
+
+* Reading the capture
+=tools/capture-solo-quirk.sh= prints a time-ordered summary. Each line is =time  CATEGORY  text=. Times are phone times with milliseconds.
+
+| Category       | Source                                                        | Use                                                   |
+|----------------+---------------------------------------------------------------+-------------------------------------------------------|
+| MARK           | your Enter presses                                            | anchor for each action                                |
+| GESTURE        | app: gesture received                                         | one line per =key*= record the app acted on           |
+| APP-ACT        | app: =gesture X (ALONE or NORMAL) -> action Y=                | the app sent or skipped an action                     |
+| APP-WARN       | app warnings                                                  | failed sync, reconnect problems                       |
+| TELEM-KEY      | raw =c9= record, name starts with =key=                       | physical gesture                                      |
+| TELEM-OP       | raw =c9= record, name starts with =op=                        | the bud acted locally (=opPlay=, =opPause=)           |
+| TELEM-WEAR     | raw =c9= record with =UnitWear= or =UnitRemove=               | wear sensor change                                    |
+| BATT-RAW       | raw =23= or =25= record                                       | level and charging flag per bud                       |
+| BATT-CASE      | raw =23= or =25= record, type 0a                              | case level                                            |
+| PRESET-READ    | raw =f7 03= or =f7 0e= reply                                  | what the buds run, per side                           |
+| PRESET-NOTIFY  | raw =f9= frame                                                | buds pushed a preset change; the app ignores it       |
+| SUPPORT        | raw =07 00= reply                                             | function types, with the =fe=, =f3=, =f1= checks      |
+| AVRCP-KEY      | =AvrcpTargetService=                                          | classic key from the bud (68 PLAY, 70 PAUSE, 69 STOP) |
+| AVRCP-NATIVE   | =AvrcpNativeInterface=, native =avrcp=                        | active-device switch, skipped key                     |
+| MCP            | =MediaControlProfile=, =MediaControlGattService=              | LE Audio play/pause request from the bud              |
+| PLAYER         | =MediaPlayerWrapper=                                          | the player's own state, PLAYING or PAUSED             |
+| A2DP-STREAM    | =A2dpStateMachine=                                            | audio stream started or stopped                       |
+| ROUTE          | =A2dpService=, =ActiveDeviceManager=, =LeAudioService=        | active audio device changes                           |
+| NOISY          | =AS.AudioDeviceBroker=, =AS.AudioDeviceInventory=             | becoming-noisy broadcast                              |
+| MSESSION       | =MediaSessionService=                                         | media button session; sender only after step 11       |
+| FOCUS          | =MediaFocusControl=                                           | audio focus changes                                   |
+
+Decision table for the window from the tap to 3 s later:
+
+| What the summary shows                                                                                   | Verdict                                         |
+|----------------------------------------------------------------------------------------------------------+-------------------------------------------------|
+| =APP-ACT ... PlayPause= and a bud action for the same tap, last =PRESET-READ= not =ff= for that side     | 1: bud and app both acted                       |
+| Same, but the last =PRESET-READ= says =ff=                                                               | 1a: the bud ignores =ff=                        |
+| =APP-ACT (ALONE)= comes before the =PRESET-READ= and sync of that dock                                   | 1b: the window                                  |
+| =APP-WARN failed to sync= after the dock and no later =PRESET-READ=                                      | 1c: failed sync                                 |
+| =APP-ACT= twice for one tap, or two =TELEM-KEY=                                                          | 5: duplicate record                             |
+| No =APP-ACT=; =TELEM-WEAR= within about 2 s before the unwanted pause or resume                          | 2: wear detection                               |
+| No =APP-ACT=; two bud-sourced commands, or one command then =NOISY= or =ROUTE=                           | 3: stack                                        |
+| =BATT-RAW= shows no 0% side within 3 s of docking, or the 0% appears and goes                            | 4: detection                                    |
+
+* TODO Reproduce [10/14]
+Work on the phone with a single media app. Use the same app for every trial. Leave a pause of 10 s between trials.
+
+- [X] 1. Write down the setup.
+  - Do: note the phone model, the Android version, the bud firmware (Sound Connect, or =xmctl status=) and the media app. In qkxm5 note: custom actions on or off; for Left and Right the normal base preset and which gestures are not "Earbud default"; whether "Different actions when used alone" is on for the remaining side and what it sets. The script saves the phone build and the app version in =info.txt=.
+  - Look for: hypotheses 1, 4 and 5 need the remaining side to be customised in the active profile. If it is not customised, the app does not emulate (=TapActionService.kt:205-207=) and they are ruled out at once.
+- [X] 2. Connect adb.
+  - Do: USB with debugging on, or wireless debugging (=adb pair IP:PORT=, then =adb connect IP:PORT=). The script prints the steps if it finds no device and exits with status 1. If adb is missing run it through =nix shell nixpkgs#android-tools -c=.
+  - Look for: =adb devices= lists the phone as =device=.
+- [X] 3. Turn on Debug logging in qkxm5 (main screen) and start the capture.
+  - Do: =tools/capture-solo-quirk.sh=. It clears logcat, captures the app tags and the Bluetooth, media-session and audio tags into =/tmp/solo-quirk-<time>/capture.log=, also saves the full logcat, and logs a =QUIRK= marker each time you press Enter. Type a short note before Enter.
+  - Look for: the line "Capturing from <serial>". Without Debug logging the summary ends with a warning that there are no raw frames.
+- [X] 4. Record the baseline with both buds in the ears.
+  - Do: press Enter with the note "baseline". Open the Tap actions screen in qkxm5. It reads the live presets and the battery (=onStart=). Tap each bud once and press Enter with what happened.
+  - Look for: =SUPPORT= (the app asks for it at connect, so force-stop and reopen the app after the capture has started if the line is missing). The recorded 2.0.5 list has =f3=yes=, =fe=no= and =f1=yes=. =fe=yes= would make hypothesis 6 live. =f1=yes= means the pause-when-removed function exists (hypothesis 2). =PRESET-READ= for a customised side should be =NO_FUNCTION(ff)= if custom actions are on. If it reads =PLAYBACK_CONTROL(20)= with both buds in, the write does not stick even in normal use (1a, strongest form). A base byte other than 00, 10, 20, 35 or ff points at hypothesis 6. =BATT-RAW= with both buds in shows both levels, with =chg=0=.
+- [X] 5. Run the dock trials. Repeat each combination at least 5 times.
+  - Combinations: dock the left or the right bud; lid closed or open; first tap after about 2 s or after 15 s; media paused or playing at the start.
+  - Do, per trial: Enter with "trial N: dock <side>, lid <closed|open>, wait <s>, start <paused|playing>". Put the bud in the case. Enter with "docked". Wait. Tap the remaining bud once. Enter with what you heard: "ok", "played then paused", "paused then resumed". Take the bud out, put both in the ears, wait 10 s.
+  - Look for: the decision table above, per failing trial. Compare failing and good trials on the same combination: which bud, lid state, wait time and start state differ. A pattern in "which bud" fits 1a and the primary/secondary role. A pattern in "wait time" fits 1b. Time from =docked= to the first =BATT-RAW= for the docked side (hypothesis 4). Time from =BATT-RAW= to the next =PRESET-READ= (the sync). Gap between the bud action and =APP-ACT= for the same tap (the lag in hypothesis 1).
+- [X] 6. Read the presets back after each dock.
+  - Do: 10 s after the dock, without tapping a bud, open the Tap actions screen. It reads =f6 03= again. Press Enter with "readback".
+  - Look for: =PRESET-READ= for the remaining side. The sync's own read just after the dock shows the state before its write (expect the native byte). The read-back shows the state after. =ff= (when the profile wants it) means the write worked, so the double toggle needs another cause. The native byte again means the write was not applied (1a) or the sync failed (=APP-WARN=, 1c). No =PRESET-READ= after the dock at all means no sync ran: see =BATT-RAW= (hypothesis 4) and =APP-WARN=. =PRESET-NOTIFY= lines show the buds pushing the record on their own, which the app ignores.
+- [X] 7. Stop the capture with Ctrl-C and keep the directory.
+  - Do: the script saves =dumpsys bluetooth_manager=, =media_session= and =audio=, and prints the summary. =summary.txt= holds a copy. =tools/capture-solo-quirk.sh --summarize <dir>/capture.log= prints it again.
+  - Look for: the excerpts at the end. "BTAudio Media Key Events" holds the last 20 bud-sourced keys with times. The audio dump shows the player events (=started=, =paused=, =stopped=) and any =BECOMING_NOISY= broadcast. The media session dump shows the media button receiver.
+- [X] 8. Isolation A: custom actions off.
+  - Do: turn off the master "Custom tap actions" switch in qkxm5. The app stops the service and syncs once, which writes the base presets back (=ui/TapActionsActivity.kt:320-324=). Check with the Tap actions screen that both sides read the native preset. Repeat step 5 with the capture running, at least 5 trials per bud.
+  - Look for: the symptom persists with no =APP-ACT= lines: the app is not the cause, so look at hypotheses 2 and 3. The symptom is gone: the app is involved (1, 4, 5).
+- [ ] 9. Isolation B: app force-stopped, bud left on =NO_FUNCTION=.
+  - Do: turn custom actions on, wait until the presets are synced, then run =adb shell am force-stop red.piper.wfanc=. With both buds in, tap the customised side. Dock the other bud, wait 15 s, tap the remaining bud. Run the capture script throughout.
+  - Look for: with both buds in, a silenced side does nothing. After the dock: nothing happens means =NO_FUNCTION= survived the dock. A normal single play or pause means the bud went back to its native preset when the other bud docked (1a, reset on dock). With the app running, that is exactly the double toggle. Play then pause with the app stopped is not the app: hypothesis 2 or 3.
+- [X] 10. PC-side variant with the phone app stopped.
+  - Do: force-stop qkxm5 and close Sound Connect. The buds accept one control client at a time, so nothing else may hold the channel. On a Linux PC run =xmctl monitor=. It holds the channel, turns on the gesture log and prints every frame decoded (xmctl's README, https://github.com/Sylonin/xmctl). Keep the capture script running in a second terminal for the phone-side AVRCP and audio lines. Tap each bud with both in, then dock one bud and tap the other. If the monitor loses the channel when a bud docks, restart it and note the time.
+  - Look for: a =key*= record followed by =opPlay= or =opPause= means the bud acts locally. With =NO_FUNCTION= on that side it must print the =key*= record only. =key*= and =op*= together after a dock, when the earlier tap printed only =key*=, means the preset reset on dock (1a). A repeated =key*= record: hypothesis 5. =unitWear= or =unitRemove= records near the failure: hypothesis 2. The battery frame for the docked bud: its level, its charging byte, and how long after the dock it arrives (hypothesis 4).
+  - =xmctl monitor= reads the preset record (=f7 03 02 <left> <right>=) when it starts and again each time a bud's battery level goes to or from 0%, so the docking test needs no other tool for record 0x03.
+  - To check record 0x0E, stop the monitor and run the probe, which also only reads: =cd tools/xm5-probe && EARBUDS_ADDR=<XM6 address> GET_PARAM=03,0e SEND=0600,f003,f00e ./target/release/xm5-tap-probe=. Rebuild with =devenv shell -- cargo build --release= if the binary is missing. Do not set =SET_PRESET=. It prints =f7 03 02 <left> <right>=, the support list (=07 00 ...=) and the capability for 0x03 and 0x0E. A command the buds do not know gets no ack in 1.5 s and is skipped, which tells you record 0x0E does not exist.
+  - Look for: the =f7 03= bytes before and after docking, as in step 6, and whether =f7 0e= or the 0x0E capability answers (hypothesis 6).
+- [ ] 11. Optional: see which package sends each media key.
+  - Do: =adb shell setprop persist.log.tag.MediaSessionService DEBUG=, then =adb reboot=. =MediaSessionService.DEBUG= is a =static final= set from that property when system_server starts (=MediaSessionService.java:118= on main, =:120= on android17-release), so a reboot is needed. The =shell= user may set =log.tag= properties (AOSP =private/shell.te=, =set_prop(shell, log_tag_prop)=). Reconnect adb, run the script again. To undo: =adb shell setprop persist.log.tag.MediaSessionService ''= and reboot.
+  - Look for: =MSESSION dispatchMediaKeyEvent, pkg=...=. =pkg=red.piper.wfanc= is the app. The Bluetooth package (uid 1002) is a bud key. Two keys for one tap from different packages confirm hypothesis 1. Two keys from the Bluetooth package point at hypothesis 3.
+- [ ] 12. Optional: turn wear detection off.
+  - Do: force-stop qkxm5, open Sound Connect, turn "Pause when removed" off (the name may differ), close Sound Connect, repeat step 5 with the app's custom actions off.
+  - Look for: the symptom is gone: hypothesis 2. It stays: hypothesis 2 is out for this setup.
+- [ ] 13. Optional: capture what the bud sent over the air.
+  - Do: Developer options, turn on the Bluetooth HCI snoop log (set to Enabled, not Filtered), switch Bluetooth off and on, repeat step 5, then =adb bugreport /tmp/quirk-bugreport.zip= and look in the zip under =FS/data/misc/bluetooth/logs/=. Open =btsnoop_hci.log= in Wireshark with the filter =btavrcp || btgatt=.
+  - Look for: AVRCP pass-through PLAY (0x44) or PAUSE (0x46) frames from the bud, and writes to the Media Control Point characteristic (0x2BA4) with opcode 0x01 (Play) or 0x02 (Pause) [per the Bluetooth MCS assigned numbers]. Two sources for one tap: hypothesis 3a. A bud command with no matching app key but a second command 1 s later: the bud itself sends both.
+- [X] 14. Decide.
+  - Do: fill the decision table with one verdict per failing trial. Write which bud, lid state, wait time and start state each verdict came from.
+  - Look for: one verdict that accounts for every failing trial and none of the good ones. If two verdicts split the trials, both mechanisms exist.
+
+* Things in qkxm5 that look wrong regardless of this bug
+These were found while reading the code, before the fix above.
+- A debug capture cannot show a preset write. =setAssignablePresets= (=EarbudsRepository.kt:224-229=) sends =f8 03= with no log line before or after, and =EarbudsConnection.kt:103-105= logs received frames only. Proposed: a =DebugLog.d= line around the send, and a read-back that replaces the optimistic cache.
+- The cached presets are optimistic (=EarbudsRepository.kt:227-228=): they are set after the ack, with no read-back.
+- =syncQuietly= swallows every failure and never retries (=TapActionService.kt:192-199=). A failed sync leaves the buds on the wrong preset until the next reconnect or =aloneSide= change.
+- Syncs can overlap (=TapActionService.kt:149,165-173= and the Tap actions screen). =EarbudPresetSync.kt:9-10= calls that harmless. An older target can be written last.
+- =onGesture= reads the live =aloneSide()= (=TapActionService.kt:202=), not the profile last written to the buds, so for the length of a sync the app and the bud disagree.
+- =parseBatteryLevel= ignores the charging bytes (=Payload.kt:75-85=), and docked detection relies on 0%, confirmed only on the XM5.
+- Record 0x0E is not handled at all (=Payload.kt:162-168=). The =0xf9= preset notify and the =0xf3= and =0xf5= key-status frames fall into =else -> null= (=Payload.kt:62-72=), so a bud that changes its own presets goes unnoticed.
+- =parseTapTelemetry= returns null on a zero-length string at offset 2 without trying offset 3 (=Payload.kt:149-160=). The probe's =describe_c9= it claims to match skips an empty string and tries offset 3 (=tools/xm5-probe/src/main.rs:106-129=).
+- =op*= and wear records are not logged as text. Debug logs show them as raw hex, so the =opPlay= evidence is easy to miss.
+- =nativeReaction= knows only presets 0x20 and 0x35 (=TapAction.kt:106-128=). Any other native preset on the XM6 gives no emulation.
+
+Documentation that disagrees with the code:
+- AGENTS.md says =Payload.parseTapTelemetry= is at =Payload.kt:88-110=. It is at =Payload.kt:149-160=.
+- =TapGesture.kt:8= refers to =Payload.TapEvent=, which does not exist. The type is =Payload.TapTriggered=.
+- =AssignablePreset.kt:4,10= says "WF-1000XM5" and "param 0x03 (left side)". The record is one combined record for both sides (=Command.kt:15-24=), and the app now supports the XM6.
+- =TapGesture.kt:4= says the XM5 detects the eight gestures. The XM6 is supported too.
+- AGENTS.md says =parseTapTelemetry= matches the probe's =describe_c9=. It differs for an empty string (see above).
+
+* Sources checked
+- AOSP =platform/packages/modules/Bluetooth=, branch =android16-release=: =AvrcpTargetService.java=, =AvrcpNativeInterface.java=, =MediaPlayerList.java=, =MediaControlProfile.java=, =MediaControlGattService.java=, =A2dpStateMachine.java=, =A2dpService.java=, =ActiveDeviceManager.java=, =MediaPlayerWrapper.java=, =HeadsetStateMachine.java=, =system/profile/avrcp/device.cc=, =system/log/include/bluetooth/log.h=. On =android17-release= and =main= only =AvrcpTargetService.java= was re-read. Its log line differs: =key=KEYCODE_MEDIA_PLAY= and "internal active player is <package>" instead of =key=68= and "to <package>". The script summary reads both.
+- AOSP =platform/frameworks/base=, branch =android16-release=: =MediaSessionService.java=, =MediaSessionRecord.java=, =AudioService.java=, =AudioDeviceBroker.java=, =AudioDeviceInventory.java=, =PlaybackActivityMonitor.java=, =MediaFocusControl.java=, =PlaybackState.java=. On =android17-release= and =main= only the =MediaSessionService= =DEBUG= line and =BECOMING_NOISY_DELAY_MS= were re-read. =DEBUG_KEY_EVENT= is =true=, so "Media button session is changed" is always logged. The per-key "dispatchMediaKeyEvent, pkg=" line needs =DEBUG=.
+- HFP is not a play/pause source: =HeadsetStateMachine.processKeyPressed= (=AT+CKPD=) only answers, hangs up or redials.
+- AOSP =platform/system/sepolicy=, =android16-release=: =private/shell.te= allows =shell= to set =log_tag_prop=.
+- libmdr (mos9527/SonyHeadphonesClient): =SystemInquiredType=, function types, preset record layouts, the 0x0E choice in =DetailsV2.hpp=, wear records in =HeadphonesV2T1.cpp=. The xmbuds notes (austin-karren/xmbuds, =knowledge/xm6-mdr-reads.md= and =.log=; no licence, facts only): XM6 firmware 2.0.5 table 1 support list (0xF3, 0xF1, 0xE7, 0x40, 0x29 present; 0xFE and 0x21 absent), =F6 01= reads =00=, =22 09= layout, LE Audio switching.
+- Not checked: the tag names on a real Pixel running Android 16 or 17, and any XM6 behaviour. The script saves the full logcat so a wrong tag name loses nothing.
